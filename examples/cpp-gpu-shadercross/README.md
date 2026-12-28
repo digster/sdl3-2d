@@ -2,13 +2,14 @@
 
 This example renders the same gradient triangle as
 [`examples/cpp-gpu/triangle.cpp`](../cpp-gpu/triangle.cpp), but with shaders
-that are **portable across Metal, Vulkan and D3D12 from a single HLSL source.**
-It uses [SDL_shadercross](https://github.com/libsdl-org/SDL_shadercross), SDL's
-official shader cross-compiler — both its **runtime library** (HLSL → SPIR-V
-→ backend-native, all in process) and its **CLI** (offline build step that
-emits inspectable `.spv` / `.msl` / `.dxil` files).
+that are **portable across Metal, Vulkan and D3D12**: instead of one hand-made
+copy per graphics API, a single SPIR-V shader is translated for the device it
+runs on. It uses [SDL_shadercross](https://github.com/libsdl-org/SDL_shadercross),
+SDL's official shader cross-compiler — both its **runtime library** (SPIR-V, or
+HLSL → SPIR-V, → backend-native, all in process) and, optionally, its **CLI**
+(offline build step that emits inspectable `.spv` / `.msl` / `.dxil` files).
 
-> **The one example with an extra dependency.** The other three demos in this
+> **An optional example with an extra dependency.** The three core demos in this
 > repo build on just `brew install sdl3`. SDL_shadercross is not in Homebrew
 > yet — see [Building SDL_shadercross on macOS](#building-sdl_shadercross-on-macos)
 > below. The top-level Makefile and CMake **detect it optionally** and skip
@@ -18,7 +19,7 @@ emits inspectable `.spv` / `.msl` / `.dxil` files).
 ## Contents
 
 ```
-triangle_shadercross.cpp     The example — single TU, ~340 lines, well-commented.
+triangle_shadercross.cpp     The example — a single, well-commented source file.
 shaders/
   triangle.vert.glsl         Vertex source in GLSL — paired with `make shaders`
                              (uses glslangValidator; no DXC needed). Default path.
@@ -31,9 +32,11 @@ shaders/
 ```
 
 The GLSL and HLSL sources are different *languages* expressing the same
-shader — pick whichever toolchain you have. The embedded HLSL strings in
-`triangle_shadercross.cpp` mirror the `.hlsl` files; keep them in sync if you
-edit either.
+shader — pick whichever toolchain you have. **To change what the default
+workflow draws, edit the `.glsl` files**; `make run-shadercross` recompiles them.
+If you also use the HLSL paths, make the same change in the `.hlsl` files and in
+the embedded strings in `triangle_shadercross.cpp`. `make test` fails if those two
+drift apart.
 
 ## Two workflows, two source languages
 
@@ -135,9 +138,9 @@ the repo root:
 
 ```sh
 # The default workflow — works on any shadercross install (DXC not required).
-make shaders                               # GLSL → SPIR-V via glslangValidator
-make run-shadercross                       # loads the .spv files, dispatches via shadercross
-./build/demo_gpu_shadercross --frames 120  # headless 120-frame smoke run
+make run-shadercross                       # GLSL → SPIR-V if needed, then run
+make shaders                               # only the GLSL → SPIR-V step, always recompiles
+./build/demo_gpu_shadercross --frames 120  # quit by itself after 120 frames
 
 # Inspect the offline output:
 ls examples/cpp-gpu-shadercross/shaders/build/
@@ -160,11 +163,12 @@ which mode was selected and which native format the device chose.
 ## What to read next
 
 - [`triangle_shadercross.cpp`](triangle_shadercross.cpp) — the full annotated
-  example. The header block (lines 1–66) is the conceptual map.
-- [`../cpp-gpu/triangle.cpp`](../cpp-gpu/triangle.cpp) — the embedded-MSL
-  sibling. Diffing the two is the cleanest way to see what shadercross adds.
-- [`../../docs/3d/13-shadercross-in-practice.html`](../../docs/3d/13-shadercross-in-practice.html)
-  — the recipe page version of this example.
+  example. The comment block at the top is the conceptual map.
+- [`../cpp-gpu/triangle.cpp`](../cpp-gpu/triangle.cpp) — the sibling that
+  carries its own MSL and SPIR-V copies. Diffing the two is the cleanest way to
+  see what shadercross replaces.
+- [Shadercross in Practice](https://digster.github.io/sdl3-tuts/3d/13-shadercross-in-practice.html)
+  on the SDL3 Recipes site — a step-by-step version of this example.
 - [SDL_shadercross README](https://github.com/libsdl-org/SDL_shadercross/blob/main/README.txt)
   and its [public header](https://github.com/libsdl-org/SDL_shadercross/blob/main/include/SDL3_shadercross/SDL_shadercross.h)
   — the canonical API reference (`SDL_ShaderCross_Init`,
