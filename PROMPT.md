@@ -129,3 +129,7 @@ Decisions reached:
   `<build>/bin/`.
 - File paths, `gfx` signatures and `run-*` targets are unchanged, because the
   SDL3 Recipes site depends on them.
+
+## 2026-12-28 — Open a pull request
+
+- Open pull request. (To merge the fixes above into `main`.)
