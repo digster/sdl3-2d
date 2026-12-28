@@ -6,11 +6,12 @@
 //   GLSL + glslangValidator (brew install glslang)      — always available, no DXC
 //   HLSL + shadercross CLI  (needs DXC linked into shadercross) — advanced path
 //
-// `make shaders` (in the repo Makefile) compiles whichever sources match the
-// tool you actually have. Whichever path you take, you end up with the same
-// `triangle.vert.spv` that the C++ example loads via
-// `SDL_ShaderCross_CompileGraphicsShaderFromSPIRV` — that function is the
-// piece doing the cross-platform dispatch, not the front-end language.
+// `make shaders` (in the repo Makefile) compiles THIS file, so it is the one the
+// default workflow draws with; `make shaders-hlsl` compiles the HLSL one instead.
+// Whichever path you take, you end up with the same `triangle.vert.spv` that the
+// C++ example loads via `SDL_ShaderCross_CompileGraphicsShaderFromSPIRV` — that
+// function is the piece doing the cross-platform dispatch, not the front-end
+// language.
 
 #version 450
 

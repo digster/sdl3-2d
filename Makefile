@@ -7,14 +7,15 @@
 #
 #   examples/c/                 — C:   gfx.c + gfx.h + traditional.c (hand-written loop)
 #   examples/cpp/               — C++: gfx.cpp + gfx.hpp + callbacks.cpp (SDL callbacks)
-#   examples/cpp-gpu/           — C++: triangle.cpp (SDL_GPU pipeline, embedded MSL)
+#   examples/cpp-gpu/           — C++: triangle.cpp (SDL_GPU pipeline, embedded shaders)
 #   examples/cpp-gpu-shadercross/ — C++: cross-platform shaders via SDL_shadercross
 #                                  (OPTIONAL — only built if SDL_shadercross is
 #                                  installed; the other three keep working without it)
 #   examples/cpp-bgfx/          — C++: hello_bgfx.cpp + triangle_bgfx.cpp + .sc shaders.
 #                                  Same problem as cpp-gpu/ solved with the bgfx
-#                                  library instead of SDL_GPU. (OPTIONAL — built only
-#                                  when bgfx is at BGFX_PREFIX. See cpp-bgfx/README.md.)
+#                                  library instead of SDL_GPU. (OPTIONAL — macOS only,
+#                                  and built only when a recent enough bgfx is at
+#                                  BGFX_PREFIX. See cpp-bgfx/README.md.)
 #
 # Each demo is built ONLY from its own folder; the object trees live in
 # separate build subdirectories and never cross. Copy any folder out and it
@@ -28,10 +29,13 @@
 #   make run-shadercross    build + run the C++ / SDL_shadercross demo (needs shadercross)
 #   make run-bgfx           build + run the C++ / bgfx hello demo (needs bgfx)
 #   make run-bgfx-triangle  build + run the C++ / bgfx hello-triangle demo
-#                           (needs bgfx AND the .bin shaders from `make bgfx-shaders`)
-#   make smoke              build all, run each with --frames 120 (non-interactive)
-#   make shaders            compile the GLSL sources to SPIR-V via glslangValidator
-#                           (default; no DXC needed). Writes into
+#   make test               run the automated checks in tests/ (no window or GPU needed)
+#   make smoke              build all, run each with --frames 120 (non-interactive;
+#                           needs a display and a GPU driver)
+#   make shaders            compile the shadercross demo's GLSL sources to SPIR-V via
+#                           glslangValidator (no DXC needed). run-shadercross and smoke
+#                           already do this when the .spv files are missing or older
+#                           than the .glsl ones. Writes into
 #                           examples/cpp-gpu-shadercross/shaders/build/
 #   make shaders-hlsl       same idea but from the HLSL sources via the `shadercross`
 #                           CLI (needs DXC). Also emits MSL/DXIL side-outputs for
@@ -39,16 +43,23 @@
 #   make bgfx-shaders       compile the .sc bgfx shader sources to Metal bytecode
 #                           via bgfx's `shaderc` (built as part of bgfx.cmake).
 #                           Writes into examples/cpp-bgfx/shaders/build/metal/.
-#   make debug-c            rebuild the C demo with -g -O0, launch lldb
-#   make debug-cpp          rebuild the C++ demo with -g -O0, launch lldb
-#   make debug-gpu          rebuild the GPU demo with -g -O0, launch lldb
-#   make debug-shadercross  rebuild the shadercross demo with -g -O0, launch lldb
-#   make debug-bgfx         rebuild the bgfx hello demo with -g -O0, launch lldb
-#   make debug-bgfx-triangle rebuild the bgfx triangle demo with -g -O0, launch lldb
+#   make gpu-spirv          regenerate examples/cpp-gpu/triangle_spirv.h after editing
+#                           examples/cpp-gpu/shaders/*.glsl (needs glslangValidator)
+#   make debug-c            build the C demo with -g -O0, launch lldb
+#   make debug-cpp          build the C++ demo with -g -O0, launch lldb
+#   make debug-gpu          build the GPU demo with -g -O0, launch lldb
+#   make debug-shadercross  build the shadercross demo with -g -O0, launch lldb
+#   make debug-bgfx         build the bgfx hello demo with -g -O0, launch lldb
+#   make debug-bgfx-triangle build the bgfx triangle demo with -g -O0, launch lldb
 #   make compdb             (re)generate compile_commands.json for editors (clangd)
-#   make clean              remove build/
+#   make clean              remove everything this Makefile built
 #
-#   make DEBUG=1 <target>   force -g -O0 instead of -O2
+#   make DEBUG=1 <target>   use -g -O0 instead of -O2. Debug builds go to build/debug/,
+#                           so they never get mixed up with the release ones in build/.
+
+# If a recipe fails halfway, delete its output, so a truncated shader or binary
+# is never mistaken for an up-to-date one on the next run.
+.DELETE_ON_ERROR:
 
 # Default to clang/clang++, but still honour an env var or `make CC=...`
 # override. `?=` alone won't work here: Make predefines CC=cc / CXX=c++ as
@@ -93,50 +104,44 @@ SHADERCROSS_BIN := $(shell command -v shadercross 2>/dev/null)
 GLSLANG_BIN := $(shell command -v glslangValidator 2>/dev/null)
 
 # Optional: bgfx (https://github.com/bkaradzic/bgfx). Like shadercross, it is
-# the second exception to the "just brew install sdl3" rule — there is no
-# Homebrew formula yet, so it is built from source by the user via the
-# bgfx.cmake wrapper repo (see examples/cpp-bgfx/README.md for the four-step
-# clone → configure → build → install + shader-headers sequence).
+# an exception to the "just install SDL3" rule: it is built from source by the
+# user via the bgfx.cmake wrapper repo (see examples/cpp-bgfx/README.md).
+# BGFX_PREFIX is where `cmake --install` put it.
 #
-# Two prefix layouts are supported:
-#   1. INSTALLED  (canonical): the result of `cmake --install ... --prefix X`.
-#                  Headers under X/include/, libs under X/lib/, tools under
-#                  X/bin/, package-config under X/lib/cmake/bgfx/.
-#   2. IN-TREE    (fallback for users who skip `cmake --install`): the
-#                  bgfx.cmake source root, with headers under {bgfx,bx,bimg}/
-#                  include/ and built archives under cmake-build/cmake/.
-# BGFX_PREFIX defaults to the installed prefix one would get from following
-# the README; override on the command line for non-standard locations.
-BGFX_PREFIX ?= third_party/bgfx-install/install
-ifeq ($(shell [ -f $(BGFX_PREFIX)/include/bgfx/bgfx.h ] && echo yes),yes)
-    # INSTALLED layout — single -I, single -L, canonical tool paths.
-    BGFX_OK         := yes
-    BGFX_INC_FLAGS  := -I$(BGFX_PREFIX)/include
-    BGFX_LIB_FLAGS  := -L$(BGFX_PREFIX)/lib
-    BGFX_SHADERC    := $(BGFX_PREFIX)/bin/shaderc
-    # bgfx.cmake's install rules don't ship bgfx_shader.sh / bgfx_compute.sh
-    # (the .sc include headers shaderc needs). Probe the canonical share/
-    # location first (step (d) of the install README populates this), then
-    # the sibling source tree, then honour an explicit override. firstword
-    # over a $(wildcard …) chain gives "the first one that exists, empty
-    # if none" without spawning a shell per probe.
-    BGFX_SHADER_INC ?= $(firstword \
-        $(wildcard $(BGFX_PREFIX)/share/bgfx/shaders) \
-        $(wildcard $(BGFX_PREFIX)/../bgfx/src))
-else ifeq ($(shell [ -f $(BGFX_PREFIX)/bgfx/include/bgfx/bgfx.h ] && echo yes),yes)
-    # IN-TREE layout — three -I, three -L, source-relative tool paths.
-    BGFX_OK         := yes
-    BGFX_INC_FLAGS  := -I$(BGFX_PREFIX)/bgfx/include -I$(BGFX_PREFIX)/bx/include -I$(BGFX_PREFIX)/bimg/include
-    BGFX_LIB_FLAGS  := -L$(BGFX_PREFIX)/cmake-build/cmake/bgfx -L$(BGFX_PREFIX)/cmake-build/cmake/bx -L$(BGFX_PREFIX)/cmake-build/cmake/bimg
-    BGFX_SHADERC    := $(BGFX_PREFIX)/cmake-build/cmake/bgfx/shaderc
-    BGFX_SHADER_INC ?= $(BGFX_PREFIX)/bgfx/src
+# bgfx changes its C++ API often, so finding the headers is not enough. The
+# examples use the SwapChain-based init, and an older install would fail with a
+# page of confusing compiler errors. BGFX_API_VERSION tells the two apart.
+BGFX_PREFIX  ?= third_party/bgfx-install/install
+BGFX_TAG     := v1.178.9699-627
+BGFX_MIN_API := 178
+BGFX_API     := $(shell sed -n 's/.*BGFX_API_VERSION UINT32_C(\([0-9]*\)).*/\1/p' $(BGFX_PREFIX)/include/bgfx/defines.h 2>/dev/null)
+UNAME_S      := $(shell uname -s)
+
+# BGFX_SKIP is the reason the bgfx demos cannot be built here; empty means they can.
+BGFX_SKIP :=
+ifneq ($(UNAME_S),Darwin)
+BGFX_SKIP := the bgfx demos are macOS-only
+else ifeq ($(BGFX_API),)
+BGFX_SKIP := bgfx not found at BGFX_PREFIX=$(BGFX_PREFIX)
+else ifneq ($(shell [ $(BGFX_API) -ge $(BGFX_MIN_API) ] && echo ok),ok)
+BGFX_SKIP := bgfx at $(BGFX_PREFIX) is too old (API $(BGFX_API), need $(BGFX_MIN_API)+; use $(BGFX_TAG))
 endif
 
+BGFX_SHADERC    := $(BGFX_PREFIX)/bin/shaderc
+# bgfx_shader.sh, which every .sc file includes, is installed with the headers.
+BGFX_SHADER_INC := $(BGFX_PREFIX)/include/bgfx
+
 # Release by default; `make DEBUG=1` or the debug-* targets switch to -g -O0.
+# make does not notice changed compiler flags, so the two kinds of build live in
+# different directories: sharing one would silently hand you whichever was
+# built first. (CMake stays out of the way too: it puts its binaries in bin/.)
+DEBUG_BUILD := build/debug
 ifdef DEBUG
-OPT := -g -O0
+OPT   := -g -O0
+BUILD := $(DEBUG_BUILD)
 else
-OPT := -O2
+OPT   := -O2
+BUILD := build
 endif
 
 WARN := -Wall -Wextra
@@ -154,24 +159,26 @@ CXXFLAGS     := -std=c++17 $(WARN) $(OPT) -I$(CPP_DIR) $(SDL_CFLAGS)
 # The GPU demo gets its OWN private include path so the cpp-gpu folder can
 # never see the cpp folder (independence rule — same as the C/C++ split).
 GPU_CXXFLAGS := -std=c++17 $(WARN) $(OPT) -I$(GPU_DIR) $(SDL_CFLAGS)
-# Same rule for the shadercross demo, plus shadercross's own cflags.
-SC_CXXFLAGS  := -std=c++17 $(WARN) $(OPT) -I$(SC_DIR)  $(SDL_CFLAGS) $(SHADERCROSS_CFLAGS)
+# Same rule for the shadercross demo, plus shadercross's own cflags. SHADER_DIR
+# tells the program where `make shaders` puts its output. It is an absolute path
+# so the demo can be started from any directory.
+SC_CXXFLAGS  := -std=c++17 $(WARN) $(OPT) -I$(SC_DIR)  $(SDL_CFLAGS) $(SHADERCROSS_CFLAGS) \
+                -DSHADER_DIR='"$(CURDIR)/$(SC_DIR)/shaders/build"'
 LDLIBS       := $(SDL_LIBS)
 
-ifeq ($(BGFX_OK),yes)
-# bgfx demo flags. -I$(BGFX_DIR) keeps the per-folder isolation rule, then
-# bgfx's own include flags (one or three -Is depending on layout, see above).
-BGFX_CXXFLAGS := -std=c++17 $(WARN) $(OPT) -I$(BGFX_DIR) $(BGFX_INC_FLAGS) $(SDL_CFLAGS)
-# bgfx.cmake's archives are unsuffixed when CMAKE_BUILD_TYPE is empty
-# (the README's default). The Apple frameworks below are bgfx's Metal-backend
-# dependencies — without them you get a wall of "undefined symbol" errors at
-# link time from -[NSWindow contentView] / Metal / IOKit interop.
-BGFX_LIBS := $(BGFX_LIB_FLAGS) -lbgfx -lbimg -lbx \
-             -framework Metal -framework MetalKit -framework Foundation \
-             -framework QuartzCore -framework IOKit -framework Cocoa
-endif
+# bgfx demo flags. -I$(BGFX_DIR) keeps the per-folder isolation rule, then bgfx's
+# own headers. bgfx itself is written in C++20, so these demos match it.
+BGFX_CXXFLAGS := -std=c++20 $(WARN) $(OPT) -I$(BGFX_DIR) -I$(BGFX_PREFIX)/include $(SDL_CFLAGS) \
+                 -DSHADER_DIR='"$(CURDIR)/$(BGFX_DIR)/shaders/build"' \
+                 -DBX_CONFIG_DEBUG=0   # bx's headers insist on this being defined
+# bgfx is a static library, so the Apple frameworks it uses have to be named
+# here (Metal rendering, plus its hardware video decoder). The list mirrors
+# bgfx.cmake's cmake/bgfx/bgfx.cmake; CMake users get it automatically.
+BGFX_LIBS := -L$(BGFX_PREFIX)/lib -lbgfx -lbimg -lbx \
+             -framework Cocoa -framework Metal -framework QuartzCore \
+             -framework IOKit -framework CoreFoundation \
+             -framework VideoToolbox -framework CoreMedia -framework CoreVideo
 
-BUILD    := build
 C_BIN    := $(BUILD)/demo_traditional
 CPP_BIN  := $(BUILD)/demo_callbacks
 GPU_BIN  := $(BUILD)/demo_gpu
@@ -188,26 +195,29 @@ BGFX_SHADER_BINS := $(BGFX_SHADER_OUT)/vs_triangle.bin $(BGFX_SHADER_OUT)/fs_tri
 # Where `make shaders` writes its cross-compiled output.
 SC_SHADER_DIR := $(SC_DIR)/shaders
 SC_SHADER_OUT := $(SC_SHADER_DIR)/build
+SC_SPV        := $(SC_SHADER_OUT)/triangle.vert.spv $(SC_SHADER_OUT)/triangle.frag.spv
 
 .PHONY: all run-c run-cpp run-gpu run-shadercross run-bgfx run-bgfx-triangle \
-        smoke shaders shaders-hlsl bgfx-shaders \
+        test smoke shaders shaders-hlsl bgfx-shaders gpu-spirv \
         debug-c debug-cpp debug-gpu debug-shadercross debug-bgfx debug-bgfx-triangle \
         compdb clean \
-        check-sdl check-shadercross check-shadercross-bin check-glslang \
-        check-bgfx check-bgfx-shaderc check-bgfx-shaders
+        check-sdl check-shadercross check-shadercross-bin check-glslang check-bgfx
 
-# `all` is gated on which optional dependencies are present: the four core
-# demos always build (just brew install sdl3); the shadercross and bgfx
-# demos each join in when their toolchain is detected. The two optional
-# blocks are independent — neither blocks the other, and either can be
-# absent without affecting the rest.
+# `all` is gated on which optional dependencies are present: the three core
+# demos always build (just install SDL3); the shadercross and bgfx demos each
+# join in when their toolchain is detected. The optional blocks are independent
+# — neither blocks the other, and either can be absent without affecting the
+# rest. The bgfx triangle also needs shaderc, which bgfx can be built without.
 CORE_BINS := $(C_BIN) $(CPP_BIN) $(GPU_BIN)
 OPT_BINS  :=
 ifeq ($(SHADERCROSS_OK),yes)
     OPT_BINS += $(SC_BIN)
 endif
-ifeq ($(BGFX_OK),yes)
-    OPT_BINS += $(BGFX_BIN) $(BGFX_TRI_BIN)
+ifeq ($(BGFX_SKIP),)
+    OPT_BINS += $(BGFX_BIN)
+ifneq ($(wildcard $(BGFX_SHADERC)),)
+    OPT_BINS += $(BGFX_TRI_BIN)
+endif
 endif
 
 all: check-sdl $(CORE_BINS) $(OPT_BINS)
@@ -216,20 +226,21 @@ ifneq ($(SHADERCROSS_OK),yes)
 	@echo "NOTE: SDL_shadercross not found via pkg-config — skipping demo_gpu_shadercross."
 	@echo "      See $(SC_DIR)/README.md to build SDL_shadercross from source."
 endif
-ifneq ($(BGFX_OK),yes)
+ifneq ($(BGFX_SKIP),)
 	@echo
-	@echo "NOTE: bgfx not found at BGFX_PREFIX=$(BGFX_PREFIX) — skipping demo_bgfx / demo_bgfx_triangle."
-	@echo "      See $(BGFX_DIR)/README.md to build bgfx.cmake from source."
-endif
-ifneq ($(SHADERCROSS_OK)$(BGFX_OK),yesyes)
+	@echo "NOTE: $(BGFX_SKIP) — skipping demo_bgfx / demo_bgfx_triangle."
+	@echo "      See $(BGFX_DIR)/README.md for how to install bgfx."
+else ifeq ($(wildcard $(BGFX_SHADERC)),)
 	@echo
+	@echo "NOTE: $(BGFX_SHADERC) not found — skipping demo_bgfx_triangle."
+	@echo "      See $(BGFX_DIR)/README.md for how to build bgfx with its shader tools."
 endif
 
 # Fail early with a clear message if SDL3 isn't installed yet.
 check-sdl:
 	@pkg-config --exists sdl3 || { \
 		echo "ERROR: SDL3 not found by pkg-config."; \
-		echo "Install it first:  brew install sdl3"; \
+		echo "Install it first:  brew install sdl3   (Linux: your distribution's SDL3 development package)"; \
 		exit 1; }
 
 # Same idea for SDL_shadercross — but only fires when you explicitly target
@@ -241,11 +252,12 @@ check-shadercross: check-sdl
 		echo "See $(SC_DIR)/README.md for build instructions on macOS."; \
 		exit 1; }
 
-# `make shaders` needs glslangValidator (Homebrew: brew install glslang).
+# `make shaders` / `make gpu-spirv` need glslangValidator (Homebrew: brew install
+# glslang; Debian/Ubuntu: glslang-tools).
 check-glslang:
 	@[ -n "$(GLSLANG_BIN)" ] || { \
 		echo "ERROR: glslangValidator not on PATH."; \
-		echo "Install it first:  brew install glslang"; \
+		echo "Install it first:  brew install glslang   (Debian/Ubuntu: glslang-tools)"; \
 		exit 1; }
 
 # `make shaders-hlsl` needs the shadercross CLI built with DXC support.
@@ -260,40 +272,10 @@ check-shadercross-bin:
 # bgfx availability — fires only for explicit bgfx targets, so the default
 # `make` still skips them gracefully when bgfx is absent.
 check-bgfx: check-sdl
-	@[ "$(BGFX_OK)" = "yes" ] || { \
-		echo "ERROR: bgfx not found at BGFX_PREFIX=$(BGFX_PREFIX)."; \
-		echo "       Probed both the installed layout ($(BGFX_PREFIX)/include/bgfx/bgfx.h)"; \
-		echo "       and the in-tree-build layout ($(BGFX_PREFIX)/bgfx/include/bgfx/bgfx.h)."; \
-		echo "See $(BGFX_DIR)/README.md for the four-step bgfx.cmake install."; \
+	@[ -z "$(BGFX_SKIP)" ] || { \
+		echo "ERROR: $(BGFX_SKIP)."; \
+		echo "See $(BGFX_DIR)/README.md for how to install bgfx."; \
 		exit 1; }
-
-# shaderc is the bgfx shader compiler binary — built by bgfx.cmake when
-# -DBGFX_BUILD_TOOLS_SHADER=ON. We need it for `make bgfx-shaders` and
-# implicitly for `make run-bgfx-triangle` (whose dependency chain triggers
-# bgfx-shaders).
-check-bgfx-shaderc: check-bgfx
-	@[ -x "$(BGFX_SHADERC)" ] || { \
-		echo "ERROR: bgfx shaderc not found at $(BGFX_SHADERC)."; \
-		echo "       Re-run the bgfx build with BGFX_BUILD_TOOLS_SHADER=ON:"; \
-		echo "         cmake --build third_party/bgfx-install/cmake-build --target shaderc -j"; \
-		exit 1; }
-	@[ -n "$(BGFX_SHADER_INC)" ] || { \
-		echo "ERROR: cannot locate bgfx's .sc shader common headers"; \
-		echo "       (bgfx_shader.sh / bgfx_compute.sh)."; \
-		echo "       Either complete step (d) of the install README (copy them into"; \
-		echo "       $(BGFX_PREFIX)/share/bgfx/shaders/), or set BGFX_SHADER_INC=/path."; \
-		exit 1; }
-
-# Verify the .bin shader outputs that demo_bgfx_triangle loads at runtime are
-# present. Stays cheap when they are; emits a single-line "run make bgfx-shaders"
-# hint when they aren't.
-check-bgfx-shaders: check-bgfx
-	@for f in $(BGFX_SHADER_BINS); do \
-		[ -s $$f ] || { \
-			echo "ERROR: missing bgfx shader binary: $$f"; \
-			echo "       Run \`make bgfx-shaders\` first."; \
-			exit 1; }; \
-	done
 
 # Separate object subdirectories keep each example's artifacts disjoint.
 $(BUILD)/c $(BUILD)/cpp $(BUILD)/cpp-gpu $(BUILD)/cpp-gpu-shadercross $(BUILD)/cpp-bgfx:
@@ -315,9 +297,9 @@ $(CPP_BIN): $(CPP_DIR)/callbacks.cpp $(BUILD)/cpp/gfx.o | $(BUILD)/cpp
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
 
 # --- C++ SDL_GPU example: a single self-contained translation unit (shaders
-#     are embedded as strings, so there is no gfx and no second .o). Built
+#     are embedded, so there is no gfx and no second .o). Built
 #     only from examples/cpp-gpu/, with that folder as its sole include path. ---
-$(GPU_BIN): $(GPU_DIR)/triangle.cpp | $(BUILD)/cpp-gpu
+$(GPU_BIN): $(GPU_DIR)/triangle.cpp $(GPU_DIR)/triangle_spirv.h | $(BUILD)/cpp-gpu
 	$(CXX) $(GPU_CXXFLAGS) $< -o $@ $(LDLIBS)
 
 # --- C++ SDL_GPU + SDL_shadercross example: same shape as the GPU demo, plus
@@ -331,43 +313,37 @@ $(SC_BIN): $(SC_DIR)/triangle_shadercross.cpp | $(BUILD)/cpp-gpu-shadercross
 # --- C++ bgfx hello demo: SDL3-window + bgfx clear + debug-text overlay, no
 #     shaders. Single self-contained translation unit (no gfx, no shadercross),
 #     compiled only from $(BGFX_DIR) with its own private include path. Only
-#     built when BGFX_OK=yes (gated by `all`); the rule itself is always
+#     built when BGFX_SKIP is empty (gated by `all`); the rule itself is always
 #     defined so a direct `make $(BGFX_BIN)` errors clearly if bgfx is missing,
 #     same as $(SC_BIN). ---
 $(BGFX_BIN): $(BGFX_DIR)/hello_bgfx.cpp | $(BUILD)/cpp-bgfx
 	$(CXX) $(BGFX_CXXFLAGS) $< -o $@ $(LDLIBS) $(BGFX_LIBS)
 
-# --- C++ bgfx triangle demo: full hello-triangle. Depends on the .bin shader
-#     outputs so that editing a .sc source (or removing the build/ dir) rebuilds
-#     shaders before re-linking. The shader binaries' rule is below in
-#     `bgfx-shaders` — it is also order-only-included here through the explicit
-#     dependency so re-linking after a .sc edit happens automatically. ---
+# --- C++ bgfx triangle demo: full hello-triangle. The compiled shaders are
+#     prerequisites, so building or running the demo compiles them first when
+#     they are missing or older than their .sc source. ---
 $(BGFX_TRI_BIN): $(BGFX_DIR)/triangle_bgfx.cpp $(BGFX_SHADER_BINS) | $(BUILD)/cpp-bgfx
 	$(CXX) $(BGFX_CXXFLAGS) $< -o $@ $(LDLIBS) $(BGFX_LIBS)
 
-# Compile the two .sc shader sources into per-renderer .bin bytecode. On macOS
-# we target Metal only; the README explains how to re-run shaderc with
-# `-p spirv` / `-p s_5_0` / etc. for cross-platform compilation.
-$(BGFX_SHADER_OUT)/vs_triangle.bin: \
-        $(BGFX_DIR)/shaders/vs_triangle.sc \
-        $(BGFX_DIR)/shaders/varying.def.sc \
-        | check-bgfx-shaderc
-	@mkdir -p $(BGFX_SHADER_OUT)
-	$(BGFX_SHADERC) -f $(BGFX_DIR)/shaders/vs_triangle.sc \
+# Compile the .sc shader sources into per-renderer .bin bytecode. The demos are
+# macOS-only, so we target Metal only; the README explains how to re-run shaderc
+# with `-p spirv` / `-p s_5_0` / etc. for other backends.
+#
+# The tool check sits inside the recipe, not in a prerequisite: a phony
+# prerequisite runs every time, so it would demand shaderc even when the
+# compiled shaders are already there.
+$(BGFX_SHADER_OUT)/vs_triangle.bin: SHADER_STAGE := vertex
+$(BGFX_SHADER_OUT)/fs_triangle.bin: SHADER_STAGE := fragment
+$(BGFX_SHADER_BINS): $(BGFX_SHADER_OUT)/%.bin: $(BGFX_DIR)/shaders/%.sc $(BGFX_DIR)/shaders/varying.def.sc
+	@[ -x "$(BGFX_SHADERC)" ] || { \
+		echo "ERROR: bgfx's shader compiler not found at $(BGFX_SHADERC)."; \
+		echo "       Rebuild bgfx with -DBGFX_BUILD_TOOLS=ON — see $(BGFX_DIR)/README.md."; \
+		exit 1; }
+	@mkdir -p $(@D)
+	$(BGFX_SHADERC) -f $< \
 	    --varyingdef $(BGFX_DIR)/shaders/varying.def.sc \
 	    -i $(BGFX_SHADER_INC) \
-	    --platform osx -p metal --type vertex \
-	    -o $@
-
-$(BGFX_SHADER_OUT)/fs_triangle.bin: \
-        $(BGFX_DIR)/shaders/fs_triangle.sc \
-        $(BGFX_DIR)/shaders/varying.def.sc \
-        | check-bgfx-shaderc
-	@mkdir -p $(BGFX_SHADER_OUT)
-	$(BGFX_SHADERC) -f $(BGFX_DIR)/shaders/fs_triangle.sc \
-	    --varyingdef $(BGFX_DIR)/shaders/varying.def.sc \
-	    -i $(BGFX_SHADER_INC) \
-	    --platform osx -p metal --type fragment \
+	    --platform osx -p metal --type $(SHADER_STAGE) \
 	    -o $@
 
 bgfx-shaders: $(BGFX_SHADER_BINS)
@@ -384,36 +360,75 @@ run-cpp: check-sdl $(CPP_BIN)
 run-gpu: check-sdl $(GPU_BIN)
 	./$(GPU_BIN)
 
-run-shadercross: check-shadercross $(SC_BIN)
+run-shadercross: check-shadercross $(SC_SPV) $(SC_BIN)
 	./$(SC_BIN)
 
 run-bgfx: check-bgfx $(BGFX_BIN)
 	./$(BGFX_BIN)
 
-run-bgfx-triangle: check-bgfx-shaders $(BGFX_TRI_BIN)
+run-bgfx-triangle: check-bgfx $(BGFX_TRI_BIN)
 	./$(BGFX_TRI_BIN)
 
+# --- Automated checks (tests/). Unlike the examples these do look across
+#     folders: comparing the C and C++ gfx copies is part of the point. They run
+#     on SDL's "dummy" video driver, so they need neither a display nor a GPU. ---
+TEST_DIR      := tests
+TEST_OUT      := $(BUILD)/tests
+TEST_CXXFLAGS := -std=c++17 $(WARN) $(OPT) $(SDL_CFLAGS)
+
+$(TEST_OUT):
+	mkdir -p $@
+
+$(TEST_OUT)/gfx_test: $(TEST_DIR)/gfx_test.cpp $(BUILD)/c/gfx.o $(BUILD)/cpp/gfx.o | $(TEST_OUT)
+	$(CXX) $(TEST_CXXFLAGS) $^ -o $@ $(LDLIBS)
+
+# The demo sources, unmodified, with a few names redirected to stand-ins. See
+# the comment at the top of stall_test.cpp.
+$(TEST_OUT)/stall_c.o: $(C_DIR)/traditional.c $(C_DIR)/gfx.h | $(TEST_OUT)
+	$(CC) $(CFLAGS) -Dmain=c_demo_main -DSDL_GetTicksNS=fake_ticks_ns \
+	    -Dgfx_fill_circle=spy_fill_circle -c $< -o $@
+
+$(TEST_OUT)/stall_cpp.o: $(CPP_DIR)/callbacks.cpp $(CPP_DIR)/gfx.hpp | $(TEST_OUT)
+	$(CXX) $(CXXFLAGS) -DSDL_MAIN_NOIMPL -DSDL_GetTicksNS=fake_ticks_ns \
+	    -Dfill_circle=spy_fill_circle -c $< -o $@
+
+$(TEST_OUT)/stall_test: $(TEST_DIR)/stall_test.cpp $(TEST_OUT)/stall_c.o $(TEST_OUT)/stall_cpp.o \
+                        $(BUILD)/c/gfx.o $(BUILD)/cpp/gfx.o | $(TEST_OUT)
+	$(CXX) $(TEST_CXXFLAGS) $^ -o $@ $(LDLIBS)
+
+test: check-sdl $(CORE_BINS) $(OPT_BINS) $(TEST_OUT)/gfx_test $(TEST_OUT)/stall_test
+	SDL_VIDEO_DRIVER=dummy ./$(TEST_OUT)/gfx_test
+	SDL_VIDEO_DRIVER=dummy ./$(TEST_OUT)/stall_test
+	./$(TEST_DIR)/cli_test.sh $(addprefix ./,$(CORE_BINS) $(OPT_BINS))
+	./$(TEST_DIR)/hlsl_sync_test.sh
+
 # Non-interactive: render 120 frames each and exit. Used to verify the build
-# without a human closing windows. Optional demos (shadercross, bgfx) only run
-# when their toolchain was detected; the conditionals keep `make smoke` exit 0
-# on machines where the optionals aren't installed.
-smoke: all
+# without a human closing windows. This opens real windows, so it needs a
+# display and a GPU driver; `make test` is the variant that needs neither.
+#
+# Optional demos run only if they were built (see `all`). The shadercross one
+# also needs its .spv files, so it is skipped if those neither exist nor can be
+# compiled here.
+ifeq ($(SHADERCROSS_OK),yes)
+ifneq ($(GLSLANG_BIN)$(word 2,$(wildcard $(SC_SPV))),)
+SMOKE_SC := yes
+endif
+endif
+
+smoke: all $(if $(SMOKE_SC),$(SC_SPV))
 	./$(C_BIN)   --frames 120
 	./$(CPP_BIN) --frames 120
 	./$(GPU_BIN) --frames 120
-ifeq ($(SHADERCROSS_OK),yes)
+ifeq ($(SMOKE_SC),yes)
 	./$(SC_BIN)  --frames 120
+else ifeq ($(SHADERCROSS_OK),yes)
+	@echo "NOTE: skipping demo_gpu_shadercross in smoke — no compiled shaders and no glslangValidator."
 endif
-ifeq ($(BGFX_OK),yes)
+ifneq ($(filter $(BGFX_BIN),$(OPT_BINS)),)
 	./$(BGFX_BIN) --frames 120
-	@# The triangle demo can only run when its .bin shaders are present;
-	@# include it conditionally so a "clean clone, no shaders compiled yet"
-	@# `make smoke` still passes.
-	@if [ -s $(BGFX_SHADER_OUT)/vs_triangle.bin ] && [ -s $(BGFX_SHADER_OUT)/fs_triangle.bin ]; then \
-		./$(BGFX_TRI_BIN) --frames 120; \
-	else \
-		echo "NOTE: skipping demo_bgfx_triangle in smoke — run \`make bgfx-shaders\` first."; \
-	fi
+endif
+ifneq ($(filter $(BGFX_TRI_BIN),$(OPT_BINS)),)
+	./$(BGFX_TRI_BIN) --frames 120
 endif
 
 # Offline-CLI workflow — DEFAULT (no DXC needed).
@@ -427,15 +442,36 @@ endif
 # Authoring in HLSL instead? `make shaders-hlsl` below uses the shadercross
 # CLI on the .hlsl sources; that path DOES need DXC linked into shadercross,
 # which on macOS is a separate install — see $(SC_DIR)/README.md.
+$(SC_SPV): $(SC_SHADER_OUT)/%.spv: $(SC_SHADER_DIR)/%.glsl
+	@[ -n "$(GLSLANG_BIN)" ] || { \
+		echo "ERROR: $@ is missing or out of date, and glslangValidator is not on PATH."; \
+		echo "Install it first:  brew install glslang   (Debian/Ubuntu: glslang-tools)"; \
+		exit 1; }
+	@mkdir -p $(@D)
+	$(GLSLANG_BIN) -V $< -o $@
+
+# Asking for it by name always recompiles from GLSL, because `make shaders-hlsl`
+# writes to the same .spv files and would otherwise look up to date here.
 shaders: check-glslang
-	@mkdir -p $(SC_SHADER_OUT)
-	$(GLSLANG_BIN) -V $(SC_SHADER_DIR)/triangle.vert.glsl -o $(SC_SHADER_OUT)/triangle.vert.spv
-	$(GLSLANG_BIN) -V $(SC_SHADER_DIR)/triangle.frag.glsl -o $(SC_SHADER_OUT)/triangle.frag.spv
+	@rm -f $(SC_SPV)
+	@$(MAKE) --no-print-directory $(SC_SPV)
 	@echo
-	@echo "Cross-compiled SPIR-V in $(SC_SHADER_OUT)/ (from GLSL via glslangValidator):"
-	@ls -1 $(SC_SHADER_OUT)/*.spv | sed 's/^/  /'
-	@echo
-	@echo "Now run:  ./$(SC_BIN) --mode spirv"
+	@echo "Cross-compiled SPIR-V in $(SC_SHADER_OUT)/ (from GLSL via glslangValidator)."
+	@echo "Now run:  make run-shadercross"
+
+# Regenerate the SPIR-V that examples/cpp-gpu/triangle.cpp embeds for Vulkan.
+# The header is committed, so this is only needed after editing the .glsl files.
+# -g0 leaves out debug names, which roughly halves the size.
+gpu-spirv: check-glslang | $(BUILD)/cpp-gpu
+	$(GLSLANG_BIN) -V -g0 --vn kVertexShaderSPIRV   $(GPU_DIR)/shaders/triangle.vert.glsl -o $(BUILD)/cpp-gpu/vert.inc
+	$(GLSLANG_BIN) -V -g0 --vn kFragmentShaderSPIRV $(GPU_DIR)/shaders/triangle.frag.glsl -o $(BUILD)/cpp-gpu/frag.inc
+	@{ echo '// triangle_spirv.h — GENERATED by "make gpu-spirv" from shaders/*.glsl. Do not edit.'; \
+	   echo '//'; \
+	   echo '// The two shaders of triangle.cpp as SPIR-V, the binary format Vulkan reads.'; \
+	   echo '#pragma once'; echo; echo '#include <cstdint>'; echo; \
+	   sed -e '/#pragma once/d' -e '/^[[:space:]]*\/\//d' $(BUILD)/cpp-gpu/vert.inc $(BUILD)/cpp-gpu/frag.inc; \
+	 } > $(GPU_DIR)/triangle_spirv.h
+	@echo "Wrote $(GPU_DIR)/triangle_spirv.h"
 
 # Offline-CLI workflow — HLSL variant (REQUIRES shadercross built with DXC).
 #
@@ -459,48 +495,42 @@ shaders-hlsl: check-shadercross-bin
 	@echo "Cross-compiled shaders in $(SC_SHADER_OUT)/ (from HLSL via shadercross):"
 	@ls -1 $(SC_SHADER_OUT)/ | sed 's/^/  /'
 
-# Force a fresh debug build (compiler flags aren't tracked by make, so we
-# remove the artifacts first), then drop into lldb — the macOS debugger.
+# Build with -g -O0 into build/debug/, then drop into lldb. The nested make is
+# what switches the flags and the output directory (see DEBUG above).
 debug-c: check-sdl
-	rm -f $(C_BIN) $(BUILD)/c/gfx.o
-	$(MAKE) DEBUG=1 $(C_BIN)
-	lldb ./$(C_BIN)
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_traditional
+	lldb ./$(DEBUG_BUILD)/demo_traditional
 
 debug-cpp: check-sdl
-	rm -f $(CPP_BIN) $(BUILD)/cpp/gfx.o
-	$(MAKE) DEBUG=1 $(CPP_BIN)
-	lldb ./$(CPP_BIN)
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_callbacks
+	lldb ./$(DEBUG_BUILD)/demo_callbacks
 
 debug-gpu: check-sdl
-	rm -f $(GPU_BIN)
-	$(MAKE) DEBUG=1 $(GPU_BIN)
-	lldb ./$(GPU_BIN)
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_gpu
+	lldb ./$(DEBUG_BUILD)/demo_gpu
 
-debug-shadercross: check-shadercross
-	rm -f $(SC_BIN)
-	$(MAKE) DEBUG=1 $(SC_BIN)
-	lldb ./$(SC_BIN)
+debug-shadercross: check-shadercross $(SC_SPV)
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_gpu_shadercross
+	lldb ./$(DEBUG_BUILD)/demo_gpu_shadercross
 
 debug-bgfx: check-bgfx
-	rm -f $(BGFX_BIN)
-	$(MAKE) DEBUG=1 $(BGFX_BIN)
-	lldb ./$(BGFX_BIN)
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_bgfx
+	lldb ./$(DEBUG_BUILD)/demo_bgfx
 
-debug-bgfx-triangle: check-bgfx-shaders
-	rm -f $(BGFX_TRI_BIN)
-	$(MAKE) DEBUG=1 $(BGFX_TRI_BIN)
-	lldb ./$(BGFX_TRI_BIN)
+debug-bgfx-triangle: check-bgfx
+	$(MAKE) DEBUG=1 $(DEBUG_BUILD)/demo_bgfx_triangle
+	lldb ./$(DEBUG_BUILD)/demo_bgfx_triangle
 
 # Editor IntelliSense (clangd / VS Code C/C++) needs a compilation database
 # to know SDL3's include path and the per-file flags. CMake emits one when
-# configured; we drop it in a dedicated subdir so it never collides with the
-# Makefile's object trees, then symlink it to the repo root where clangd
-# auto-discovers it. Re-run after `make clean` (which wipes build/).
+# configured; we keep that configure step in a dedicated subdir, then symlink
+# the result to the repo root where clangd auto-discovers it.
 compdb: check-sdl
-	cmake -S . -B $(BUILD)/cmake >/dev/null
-	ln -sf $(BUILD)/cmake/compile_commands.json compile_commands.json
+	cmake -S . -B build/cmake >/dev/null
+	ln -sf build/cmake/compile_commands.json compile_commands.json
 	@echo "compile_commands.json ready - reload VS Code (or run: clangd: Restart language server)."
 
+# Only what this Makefile built. A CMake tree inside build/ is left alone.
 clean:
-	rm -rf $(BUILD)
-	rm -f compile_commands.json
+	rm -rf build/debug build/c build/cpp build/cpp-gpu build/cpp-gpu-shadercross build/cpp-bgfx build/tests
+	rm -f build/demo_*

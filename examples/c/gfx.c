@@ -12,7 +12,9 @@
  */
 #include "gfx.h"
 
-#include <math.h>   /* sqrtf — used by the filled-circle scanline math */
+/* Points buffered by gfx_circle() before they are handed to SDL. Any size of at
+ * least 8 works; this one covers a radius of about 45 px in a single batch. */
+#define CIRCLE_BATCH 256
 
 void gfx_clear(SDL_Renderer *renderer, Uint8 r, Uint8 g, Uint8 b)
 {
@@ -66,21 +68,45 @@ void gfx_circle(SDL_Renderer *renderer, float cx, float cy, float radius)
      * decision variable: its sign tells us whether the next pixel steps
      * straight down (y++) or also inward (x--), using only integer adds — no
      * trig, no sqrt in the loop.
+     *
+     * Two details about the drawing itself:
+     *  - Points are collected and sent with SDL_RenderPoints, because one call
+     *    per batch is noticeably cheaper than one call per pixel.
+     *  - Where octants meet, mirroring yields the same pixel twice (on the axes,
+     *    y == 0, and on the diagonals, x == y). Those repeats are skipped: with
+     *    a translucent colour they would stand out as extra-dense dots.
      */
+    SDL_FPoint pts[CIRCLE_BATCH];
+    int n = 0;
     int x = (int)radius;
     int y = 0;
     int d = 1 - x;
 
     while (x >= y) {
-        /* 8 mirrored points of the current (x, y) about the centre. */
-        SDL_RenderPoint(renderer, cx + (float)x, cy + (float)y);
-        SDL_RenderPoint(renderer, cx - (float)x, cy + (float)y);
-        SDL_RenderPoint(renderer, cx + (float)x, cy - (float)y);
-        SDL_RenderPoint(renderer, cx - (float)x, cy - (float)y);
-        SDL_RenderPoint(renderer, cx + (float)y, cy + (float)x);
-        SDL_RenderPoint(renderer, cx - (float)y, cy + (float)x);
-        SDL_RenderPoint(renderer, cx + (float)y, cy - (float)x);
-        SDL_RenderPoint(renderer, cx - (float)y, cy - (float)x);
+        const float fx = (float)x, fy = (float)y;
+
+        if (n > CIRCLE_BATCH - 8) {           /* no room for 8 more: flush */
+            SDL_RenderPoints(renderer, pts, n);
+            n = 0;
+        }
+
+        /* Up to 8 mirrored points of the current (x, y) about the centre. */
+        pts[n++] = (SDL_FPoint){ cx + fx, cy + fy };
+        if (x != 0) {
+            pts[n++] = (SDL_FPoint){ cx - fx, cy - fy };
+        }
+        if (x != 0 && y != 0) {
+            pts[n++] = (SDL_FPoint){ cx - fx, cy + fy };
+            pts[n++] = (SDL_FPoint){ cx + fx, cy - fy };
+        }
+        if (x != y) {                         /* the same again, x/y swapped */
+            pts[n++] = (SDL_FPoint){ cx + fy, cy + fx };
+            pts[n++] = (SDL_FPoint){ cx - fy, cy - fx };
+            if (y != 0) {
+                pts[n++] = (SDL_FPoint){ cx - fy, cy + fx };
+                pts[n++] = (SDL_FPoint){ cx + fy, cy - fx };
+            }
+        }
 
         y++;
         if (d <= 0) {
@@ -90,6 +116,7 @@ void gfx_circle(SDL_Renderer *renderer, float cx, float cy, float radius)
             d += 2 * (y - x) + 1;             /* step diagonally: y++, x-- */
         }
     }
+    SDL_RenderPoints(renderer, pts, n);
 }
 
 void gfx_fill_circle(SDL_Renderer *renderer, float cx, float cy, float radius)
@@ -104,10 +131,13 @@ void gfx_fill_circle(SDL_Renderer *renderer, float cx, float cy, float radius)
      * sqrt(r^2 - dy^2). Drawing one horizontal line per row fills the whole
      * disc, needs no extra SDL features, and honours the current colour/alpha
      * exactly (SDL_RenderGeometry would require 0..1 float colours instead).
+     *
+     * SDL_sqrtf rather than <math.h>'s sqrtf: Linux keeps the latter in a
+     * separate library (-lm), and SDL's version needs nothing extra to link.
      */
     int r = (int)radius;
     for (int dy = -r; dy <= r; ++dy) {
-        float half_w = sqrtf((float)(r * r - dy * dy));
+        float half_w = SDL_sqrtf((float)(r * r - dy * dy));
         SDL_RenderLine(renderer,
                        cx - half_w, cy + (float)dy,
                        cx + half_w, cy + (float)dy);

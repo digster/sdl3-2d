@@ -97,3 +97,39 @@ Resulting in: new `examples/cpp-gpu-shadercross/` folder
 (`triangle_shadercross.cpp` + parallel `.hlsl` and `.glsl` shader sources +
 sibling `README.md`), Makefile/CMake updates for optional detection, and the
 new recipe 13.
+
+## 2026-12-28 — In-depth analysis for improvements
+
+- Do an in-depth analysis for any improvements.
+
+Outcome: analysis only, no code changed. Findings and how each was checked are
+in `memory/2026-12-28.md`.
+
+## 2026-12-28 — Cross-check against outside feedback
+
+- I got some feedback on this repo while working on another repo. See if you
+  missed any points. (Two screenshots: bgfx examples, bgfx README, main README,
+  leftover submodule, Mac-only `triangle.cpp`.)
+
+Outcome: checked each point, no code changed. Results are appended to
+`memory/2026-12-28.md`.
+
+## 2026-12-28 — Fix everything
+
+- Fix everything. (In reply to: "Should I fix everything from both lists,
+  including making the triangle demo run on Linux?")
+
+Decisions reached:
+
+- bgfx demos target `v1.178.9699-627`, the version the SDL3 Recipes site uses.
+  The broken submodule entry is deleted, not repaired. They stay macOS-only.
+- `cpp-gpu/` now carries a committed, generated SPIR-V copy of its shaders, which
+  relaxes the old "MSL only" rule but keeps "no shader compiler needed to build".
+- Release programs stay in `build/`; debug ones go to `build/debug/` and CMake's to
+  `<build>/bin/`.
+- File paths, `gfx` signatures and `run-*` targets are unchanged, because the
+  SDL3 Recipes site depends on them.
+
+## 2026-12-28 — Open a pull request
+
+- Open pull request. (To merge the fixes above into `main`.)

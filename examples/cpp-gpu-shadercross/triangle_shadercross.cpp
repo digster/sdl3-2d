@@ -2,10 +2,9 @@
  * triangle_shadercross.cpp — SDL3 GPU + SDL_shadercross cross-platform shaders.
  *
  * THE SIBLING `examples/cpp-gpu/triangle.cpp` draws the same gradient triangle,
- * but ships its shaders as Metal Shading Language *source text* — which means
- * that binary only runs on the macOS Metal backend. To make the same code work
- * on Vulkan (Linux) it would need SPIR-V bytecode, and on D3D12 (Windows) it
- * would need DXIL — different formats produced by different toolchains.
+ * but has to carry one copy of every shader per graphics API: Metal Shading
+ * Language source text for Metal, SPIR-V bytecode for Vulkan, and it would need
+ * DXIL as well for D3D12 — different formats produced by different toolchains.
  *
  * THIS EXAMPLE does the portable version. It uses SDL's official cross-compiler
  *
@@ -53,15 +52,15 @@
  * to see how thin the difference really is — the cross-platform piece is the
  * second function call, not the first.
  *
- * WHY THIS EXAMPLE IS THE ONE EXCEPTION
+ * WHY THIS EXAMPLE NEEDS MORE THAN SDL3
  * -------------------------------------
- * The other three examples in this repo build on just `brew install sdl3`.
+ * The three core examples in this repo build on just `brew install sdl3`.
  * SDL_shadercross is *not* in Homebrew (it depends on SPIRV-Cross and
  * optionally DXC, and there is no formula). Building it from source is a small
  * but real extra step — see ./README.md in this folder for the macOS recipe.
  *
  * The top-level Makefile / CMake detect SDL_shadercross at configure time and
- * **skip this target cleanly when it is missing** — the other three demos keep
+ * **skip this target cleanly when it is missing** — the other demos keep
  * working unchanged. So this folder's extra dependency stays opt-in.
  *
  * Loop and lifecycle mirror examples/cpp-gpu/triangle.cpp deliberately: same
@@ -70,27 +69,29 @@
  * files is *how shaders enter the pipeline*. Diffing them is a good way to
  * see that addition in isolation.
  *
- * Run `make shaders && ./demo_gpu_shadercross` for the default SPIRV mode
- * (the shaders/build/triangle.vert.spv and triangle.frag.spv files must
- * exist first). Or, if your local shadercross was built with DXC,
- * `./demo_gpu_shadercross --mode runtime` to exercise the HLSL-string path.
- * Add `--frames 120` for a non-interactive smoke run either way.
+ * Run `make run-shadercross` for the default SPIRV mode (it compiles the .spv
+ * files first if needed). Or, if your local shadercross was built with DXC,
+ * `./build/demo_gpu_shadercross --mode runtime` to exercise the HLSL-string
+ * path. Add `--frames 120` for a non-interactive smoke run either way.
  */
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>                  // real entry point on macOS
 #include <SDL3_shadercross/SDL_shadercross.h>
 
-#include <cstring>                          // std::strcmp
-#include <cstdlib>                          // std::atol
+#include <charconv>                         // std::from_chars
+#include <cstring>                          // std::strcmp, std::strlen
 #include <string>                           // std::string (for SPIR-V path build)
 
 /* ──────────────────────────────────────────────────────────────────────────
  * The two shader stages, authored in HLSL.
  *
- * These strings are byte-for-byte the same as the .hlsl files in shaders/ —
- * shipped twice on purpose. The strings power --mode runtime; the files power
- * --mode spirv (via the shadercross CLI in `make shaders`). Edit both in sync.
+ * These strings contain the same code as the .hlsl files in shaders/ (minus the
+ * comments) — shipped twice on purpose. The strings power --mode runtime; the
+ * files feed `make shaders-hlsl`. Neither is used by the default workflow:
+ * `make shaders` compiles the .glsl files. So when you change a shader, change
+ * the .glsl file, the .hlsl file and the string here (`make test` checks that
+ * the last two match).
  *
  * HLSL semantics (SV_VertexID / SV_Position / SV_Target / COLOR0) are what
  * make this portable: DXC emits SPIR-V with the right `BuiltIn` decorations,
@@ -160,7 +161,7 @@ struct AppState {
 /* Small helper: log an SDL error with context, return APP_FAILURE. */
 static SDL_AppResult fail(const char *what)
 {
-    SDL_Log("%s: %s", what, SDL_GetError());
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %s", what, SDL_GetError());
     return SDL_APP_FAILURE;
 }
 
@@ -197,12 +198,16 @@ static void log_device_shader_formats(SDL_GPUShaderFormat f)
  * DXIL (Metal / D3D12) before creating the shader. We never see that step.
  * ────────────────────────────────────────────────────────────────────────── */
 
-/* Build the on-disk path for a precompiled SPIR-V file. Relative to CWD so
- * `./build/demo_gpu_shadercross --mode spirv` from the repo root just works
- * after `make shaders`. */
+/* Directory holding the precompiled .spv files. Both build systems define it as
+ * an absolute path, so the demo can be started from anywhere. The fallback is
+ * for building this folder on its own: run the program from inside it. */
+#ifndef SHADER_DIR
+#define SHADER_DIR "shaders/build"
+#endif
+
 static std::string spirv_path(const char *basename)
 {
-    return std::string("examples/cpp-gpu-shadercross/shaders/build/") + basename;
+    return std::string(SHADER_DIR "/") + basename;
 }
 
 /* Produce a SPIR-V byte buffer from one HLSL string (runtime path). The
@@ -269,7 +274,7 @@ static SDL_GPUShader *load_stage(SDL_GPUDevice               *device,
         bytes = compile_hlsl_to_spirv(hlsl_source, stage, &size);
         if (!bytes) {
             const char *err = SDL_GetError();
-            SDL_Log("CompileSPIRVFromHLSL: %s", err);
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "CompileSPIRVFromHLSL: %s", err);
             /* Most common failure mode on macOS: shadercross was built with
              * `-DSDLSHADERCROSS_DXC=OFF` and so it cannot do HLSL → SPIR-V.
              * Surface a concrete next step instead of leaving the user
@@ -286,8 +291,9 @@ static SDL_GPUShader *load_stage(SDL_GPUDevice               *device,
         std::string path = spirv_path(spirv_basename);
         bytes = load_spirv_file(path.c_str(), &size);
         if (!bytes) {
-            SDL_Log("SDL_LoadFile(%s): %s — did you run `make shaders`?",
-                    path.c_str(), SDL_GetError());
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL_LoadFile(%s): %s — did you run `make shaders`?",
+                         path.c_str(), SDL_GetError());
             return nullptr;
         }
     }
@@ -295,9 +301,39 @@ static SDL_GPUShader *load_stage(SDL_GPUDevice               *device,
     SDL_GPUShader *sh = spirv_to_shader(device, bytes, size, stage);
     SDL_free(bytes);                    // shader has consumed the bytes now
     if (!sh) {
-        SDL_Log("CompileGraphicsShaderFromSPIRV: %s", SDL_GetError());
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "CompileGraphicsShaderFromSPIRV: %s", SDL_GetError());
     }
     return sh;
+}
+
+/* Read the command line: `--frames N` (N >= 1) quits after N frames so scripts
+ * can run the demo unattended, `--mode` picks where the SPIR-V comes from.
+ * Anything else is rejected: a typo that silently ran forever would hang those
+ * scripts. */
+static bool parse_args(int argc, char *argv[], long &max_frames, ShaderMode &mode)
+{
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            const char *text = argv[++i], *end = text + std::strlen(text);
+            long n = 0;
+            // `ptr` stops at the first non-digit, so this also refuses "12x".
+            const auto [ptr, ec] = std::from_chars(text, end, n);
+            if (ec == std::errc{} && ptr == end && n >= 1) {
+                max_frames = n;
+                continue;
+            }
+        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            ++i;
+            if (std::strcmp(argv[i], "spirv") == 0)   { mode = ShaderMode::SPIRV;   continue; }
+            if (std::strcmp(argv[i], "runtime") == 0) { mode = ShaderMode::RUNTIME; continue; }
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bad argument '%s'\nusage: %s [--frames N] [--mode spirv|runtime]   (N >= 1)",
+                     argv[i], argv[0]);
+        return false;
+    }
+    return true;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -307,6 +343,12 @@ static SDL_GPUShader *load_stage(SDL_GPUDevice               *device,
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 {
+    long       max_frames = -1;                 // -1 = run until quit
+    ShaderMode mode       = ShaderMode::SPIRV;
+    if (!parse_args(argc, argv, max_frames, mode)) {
+        return SDL_APP_FAILURE;
+    }
+
     SDL_SetAppMetadata("SDL3 2D - GPU + shadercross (C++)", "1.0",
                        "com.example.sdl3_2d");
 
@@ -317,21 +359,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     AppState *st = new AppState();
     *appstate = st;                             // store early — Quit can clean up
 
-    /* CLI parsing. --mode picks the shader source; --frames N exits after N
-     * frames so `make smoke` (and any future CI) can run this headless. */
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            st->max_frames = std::atol(argv[++i]);
-        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
-            const char *m = argv[++i];
-            if      (std::strcmp(m, "runtime") == 0) st->mode = ShaderMode::RUNTIME;
-            else if (std::strcmp(m, "spirv")   == 0) st->mode = ShaderMode::SPIRV;
-            else {
-                SDL_Log("--mode must be 'runtime' or 'spirv', got '%s'", m);
-                return SDL_APP_FAILURE;
-            }
-        }
-    }
+    st->max_frames = max_frames;
+    st->mode       = mode;
     SDL_Log("shader mode: %s",
             st->mode == ShaderMode::SPIRV   ? "spirv   (loaded from .spv on disk; default)"
                                             : "runtime (HLSL → SPIR-V at startup; requires DXC)");
@@ -455,8 +484,8 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     AppState *st = static_cast<AppState *>(appstate);
 
     /* Per-frame command sequence. Same shape as examples/cpp-gpu/triangle.cpp;
-     * see that file for the full narration. The NULL-swapchain branch is what
-     * keeps headless `make smoke` valid (window minimized / no display). */
+     * see that file for the full narration, including why a NULL swapchain
+     * texture (e.g. a minimized window) is not an error. */
     SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(st->device);
     if (!cmd) {
         return fail("SDL_AcquireGPUCommandBuffer");
@@ -498,8 +527,7 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 
     AppState *st = static_cast<AppState *>(appstate);
     if (!st) {
-        SDL_ShaderCross_Quit();             // matches an unbalanced Init
-        return;
+        return;                             // failed before anything was created
     }
 
     /* Release in reverse order of creation. We do NOT call SDL_Quit(): the

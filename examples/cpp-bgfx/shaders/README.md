@@ -15,8 +15,10 @@ via `bgfx::createShader(bgfx::copy(bytes, size))`.
 
 ## Gotcha — keep `varying.def.sc` comment-free
 
-bgfx's `varying.def.sc` parser **silently drops declarations that follow
-`//` comments**. There is no error message; affected attributes just stop
+An earlier version of bgfx's `varying.def.sc` parser **silently dropped
+declarations that follow `//` comments**. The version pinned in
+[`../README.md`](../README.md) handled them fine in a quick test, but the failure
+is nasty enough to keep avoiding: there is no error message; affected attributes just stop
 appearing in the generated shader, and your draws come out blank or
 shaderc errors complaining about "unknown variable a_position" deep inside
 the generated HLSL intermediate.
@@ -31,7 +33,7 @@ handle `//` properly) or this README.
 
 ```sh
 shaderc=$BGFX_PREFIX/bin/shaderc
-inc=$BGFX_PREFIX/share/bgfx/shaders
+inc=$BGFX_PREFIX/include/bgfx
 
 # Metal (default for macOS)
 $shaderc -f vs_triangle.sc --varyingdef varying.def.sc -i $inc \
@@ -41,7 +43,7 @@ $shaderc -f vs_triangle.sc --varyingdef varying.def.sc -i $inc \
 $shaderc -f vs_triangle.sc --varyingdef varying.def.sc -i $inc \
     --platform linux -p spirv --type vertex -o build/spirv/vs_triangle.bin
 
-# DXBC (D3D11)
+# DXBC (D3D11) — needs a shaderc built on Windows
 $shaderc -f vs_triangle.sc --varyingdef varying.def.sc -i $inc \
     --platform windows -p s_5_0 --type vertex -o build/d3d11/vs_triangle.bin
 ```
