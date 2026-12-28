@@ -230,9 +230,9 @@ Things worth knowing:
   can succeed but yield a NULL texture, for example while the window is
   minimized. The example skips drawing that frame but still submits the command
   buffer.
-- **It always needs a GPU driver and a real display.** Under SDL's invisible
-  `dummy` video driver (`SDL_VIDEO_DRIVER=dummy`), creating the device fails.
-  The 2D examples do run that way.
+- **It always needs a GPU driver**, and it cannot run on SDL's invisible `dummy`
+  video driver (`SDL_VIDEO_DRIVER=dummy`): creating the device fails there. The
+  2D examples have neither restriction.
 - **Resize needs no pipeline rebuild** — SDL recreates the swapchain for you.
 
 Run it with `make run-gpu`.
