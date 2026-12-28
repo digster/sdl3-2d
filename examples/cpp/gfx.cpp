@@ -12,10 +12,13 @@
  */
 #include "gfx.hpp"
 
-#include <array>
 #include <cmath>   // std::sqrt — used by the filled-circle scanline math
 
 namespace gfx {
+
+// Points buffered by circle() before they are handed to SDL. Any size of at
+// least 8 works; this one covers a radius of about 45 px in a single batch.
+static constexpr int kCircleBatch = 256;
 
 void clear(SDL_Renderer *renderer, Uint8 r, Uint8 g, Uint8 b)
 {
@@ -77,9 +80,7 @@ void circle(SDL_Renderer *renderer, float cx, float cy, float radius)
      *    y == 0, and on the diagonals, x == y). Those repeats are skipped: with
      *    a translucent colour they would stand out as extra-dense dots.
      */
-    // Any size of at least 8 works; 256 covers a radius of about 45 px in one
-    // batch.
-    std::array<SDL_FPoint, 256> pts;
+    SDL_FPoint pts[kCircleBatch];
     int n = 0;
     int x = static_cast<int>(radius);
     int y = 0;
@@ -88,8 +89,8 @@ void circle(SDL_Renderer *renderer, float cx, float cy, float radius)
     while (x >= y) {
         const float fx = static_cast<float>(x), fy = static_cast<float>(y);
 
-        if (n > static_cast<int>(pts.size()) - 8) {   // no room for 8 more: flush
-            SDL_RenderPoints(renderer, pts.data(), n);
+        if (n > kCircleBatch - 8) {           // no room for 8 more: flush
+            SDL_RenderPoints(renderer, pts, n);
             n = 0;
         }
 
@@ -119,7 +120,7 @@ void circle(SDL_Renderer *renderer, float cx, float cy, float radius)
             d += 2 * (y - x) + 1;             // step diagonally: y++, x--
         }
     }
-    SDL_RenderPoints(renderer, pts.data(), n);
+    SDL_RenderPoints(renderer, pts, n);
 }
 
 void fill_circle(SDL_Renderer *renderer, float cx, float cy, float radius)
