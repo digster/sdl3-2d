@@ -1,0 +1,116 @@
+# Builds every example and runs `make test` and `make smoke` (see "Testing" in
+# ARCHITECTURE.md). The bgfx job exists because nothing used to compile those
+# demos, and a bgfx API change broke them unnoticed.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SDL_VERSION: 3.4.22
+      SDL_PREFIX: ${{ github.workspace }}/.deps/sdl3
+    steps:
+      - uses: actions/checkout@v7
+      # mesa-vulkan-drivers brings lavapipe, a Vulkan driver that runs on the CPU.
+      - name: Install compilers, X11 headers, software Vulkan and a virtual display
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ninja-build pkg-config xvfb mesa-vulkan-drivers \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxkbcommon-dev
+      # Ubuntu 24.04 has no SDL3 package.
+      - name: Restore SDL3
+        id: sdl
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.SDL_PREFIX }}
+          key: sdl3-${{ env.SDL_VERSION }}-${{ runner.os }}
+      - name: Build SDL3
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/sdl"
+          curl -fsSL "https://www.libsdl.org/release/SDL3-$SDL_VERSION.tar.gz" | tar xz -C "$RUNNER_TEMP/sdl" --strip-components=1
+          cmake -S "$RUNNER_TEMP/sdl" -B "$RUNNER_TEMP/sdl/build" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$SDL_PREFIX"
+          cmake --build "$RUNNER_TEMP/sdl/build" --target install
+      - run: echo "PKG_CONFIG_PATH=$SDL_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - run: make
+      - run: make test
+      # -noreset: by default Xvfb restarts whenever its last client disconnects,
+      # which can fail the next demo's connection.
+      - run: xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24 -noreset" make smoke
+      - name: CMake build, in the same directory
+        run: |
+          cmake -B build -DCMAKE_PREFIX_PATH="$SDL_PREFIX"
+          cmake --build build
+          SDL_VIDEO_DRIVER=dummy ./build/bin/demo_traditional --frames 5
+          SDL_VIDEO_DRIVER=dummy ./build/bin/demo_callbacks --frames 5
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install sdl3 pkgconf
+      - run: make
+      - run: make test
+      - run: make smoke
+      - name: CMake build, in the same directory
+        run: |
+          cmake -B build
+          cmake --build build
+          SDL_VIDEO_DRIVER=dummy ./build/bin/demo_traditional --frames 5
+          SDL_VIDEO_DRIVER=dummy ./build/bin/demo_callbacks --frames 5
+
+  bgfx:
+    name: bgfx (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install sdl3 pkgconf
+      - name: Read the pinned bgfx version
+        run: sed -n 's/^BGFX_TAG *:= */BGFX_TAG=/p' Makefile >> "$GITHUB_ENV"
+      - name: Restore bgfx
+        id: bgfx
+        uses: actions/cache@v6
+        with:
+          path: third_party/bgfx-install/install
+          key: bgfx-${{ env.BGFX_TAG }}-${{ runner.os }}-${{ runner.arch }}
+      # Same steps as examples/cpp-bgfx/README.md.
+      - name: Install bgfx
+        if: steps.bgfx.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$BGFX_TAG" https://github.com/bkaradzic/bgfx.cmake third_party/bgfx.cmake
+          cmake -S third_party/bgfx.cmake -B third_party/bgfx.cmake/build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DBGFX_BUILD_EXAMPLES=OFF \
+                -DCMAKE_INSTALL_PREFIX="$PWD/third_party/bgfx-install/install"
+          cmake --build third_party/bgfx.cmake/build --parallel "$(sysctl -n hw.ncpu)"
+          cmake --install third_party/bgfx.cmake/build
+      - run: make
+      - run: make test
+      # Name the demos: `make smoke` would pass by skipping them if detection broke.
+      - run: ./build/demo_bgfx --frames 120
+      - run: ./build/demo_bgfx_triangle --frames 120
+      - name: CMake build
+        run: |
+          cmake -B build
+          cmake --build build
+          ./build/bin/demo_bgfx_triangle --frames 120
