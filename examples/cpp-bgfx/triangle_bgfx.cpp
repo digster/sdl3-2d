@@ -32,21 +32,19 @@
  * sibling shaders/README.md explains how to add SPIR-V / DXBC outputs for
  * cross-platform deployment.
  *
- * Run `./demo_bgfx_triangle`, or `./demo_bgfx_triangle --frames 120` for the
- * non-interactive smoke build. The example MUST be run from the repo root
- * (which is what `make run-bgfx-triangle` does) so the relative shader paths
- * below resolve.
+ * Run `make run-bgfx-triangle`, which compiles the shaders first if needed, or
+ * `./build/demo_bgfx_triangle --frames 120` for a non-interactive smoke run.
  */
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
 #include <bgfx/bgfx.h>
-#include <bgfx/platform.h>
 
-#include <cstring>
-#include <cstdlib>
+#include <charconv>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 /* ──────────────────────────────────────────────────────────────────────────
  * The geometry. Three vertices in clip space [-1, +1], one per corner of the
@@ -104,46 +102,72 @@ struct AppState {
 
 static SDL_AppResult fail(const char *what)
 {
-    SDL_Log("%s: %s", what, SDL_GetError());
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %s", what, SDL_GetError());
     return SDL_APP_FAILURE;
 }
 
-/* Identical helper to hello_bgfx.cpp. Duplicated on purpose — the per-folder
- * isolation rule means no shared header between these two files. */
-static void *get_native_window_handle(SDL_Window *window)
+/* Identical to hello_bgfx.cpp, like describe_window() below. Duplicated on
+ * purpose: the examples share no source, so there is no common header. */
+static bool parse_args(int argc, char *argv[], long &max_frames)
 {
-    SDL_PropertiesID props = SDL_GetWindowProperties(window);
-#if defined(__APPLE__)
-    return SDL_GetPointerProperty(props,
-                                  SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
-                                  nullptr);
-#else
-    (void)props; return nullptr;
-#endif
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            const char *text = argv[++i], *end = text + std::strlen(text);
+            long n = 0;
+            // `ptr` stops at the first non-digit, so this also refuses "12x".
+            const auto [ptr, ec] = std::from_chars(text, end, n);
+            if (ec == std::errc{} && ptr == end && n >= 1) {
+                max_frames = n;
+                continue;
+            }
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bad argument '%s'\nusage: %s [--frames N]   (N >= 1)",
+                     argv[i], argv[0]);
+        return false;
+    }
+    return true;
 }
+
+/* Describe the SDL window in bgfx's terms; see hello_bgfx.cpp for the details.
+ * Returns false when there is no Cocoa window to hand over. */
+static bool describe_window(SDL_Window *window, bgfx::SwapChain &sc)
+{
+    sc.nwh = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                    SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                                    nullptr);
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    sc.width  = static_cast<uint32_t>(w);
+    sc.height = static_cast<uint32_t>(h);
+    return sc.nwh != nullptr;
+}
+
+/* Directory holding the compiled shaders. Both build systems define it as an
+ * absolute path, so the demo can be started from anywhere. The fallback is for
+ * building this folder on its own: run the program from inside it. */
+#ifndef SHADER_DIR
+#define SHADER_DIR "shaders/build"
+#endif
 
 /* Load a pre-compiled bgfx shader binary from disk and wrap it in an
  * SDL3-owned buffer. The caller frees the bytes with SDL_free() — but in
  * practice we hand them straight to bgfx::copy(), which makes its own copy
  * for the GPU upload, so the caller can free immediately. Returns nullptr
- * on failure and logs a helpful "did you run `make bgfx-shaders`?" hint.
- *
- * The path is resolved relative to the current working directory (which is
- * the repo root when launched via `make run-bgfx-triangle`), the same
- * convention examples/cpp-gpu-shadercross/triangle_shadercross.cpp uses. */
+ * on failure and logs a helpful "run `make bgfx-shaders`" hint. */
 static void *load_shader_blob(const char *basename, size_t *out_size)
 {
-    char path[256];
     /* Renderer subdir under shaders/build/ — Metal-only on macOS today; the
      * sibling shaders/README.md explains how to add others. */
-    SDL_snprintf(path, sizeof(path),
-                 "examples/cpp-bgfx/shaders/build/metal/%s", basename);
+    const std::string path = std::string(SHADER_DIR "/metal/") + basename;
 
-    void *bytes = SDL_LoadFile(path, out_size);
+    void *bytes = SDL_LoadFile(path.c_str(), out_size);
     if (!bytes) {
-        SDL_Log("SDL_LoadFile(%s): %s", path, SDL_GetError());
-        SDL_Log("  Run `make bgfx-shaders` first (compiles shaders/*.sc into the");
-        SDL_Log("  per-renderer .bin files this demo loads at startup).");
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "SDL_LoadFile(%s): %s\n"
+                     "  Run `make bgfx-shaders` first (compiles shaders/*.sc into the\n"
+                     "  per-renderer .bin files this demo loads at startup).",
+                     path.c_str(), SDL_GetError());
     }
     return bytes;
 }
@@ -169,13 +193,19 @@ static bgfx::ShaderHandle load_shader(const char *basename)
 
     bgfx::ShaderHandle sh = bgfx::createShader(mem);
     if (!bgfx::isValid(sh)) {
-        SDL_Log("bgfx::createShader(%s): invalid handle (corrupt .bin?)", basename);
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bgfx::createShader(%s): invalid handle (corrupt .bin?)", basename);
     }
     return sh;
 }
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 {
+    long max_frames = -1;
+    if (!parse_args(argc, argv, max_frames)) {
+        return SDL_APP_FAILURE;
+    }
+
     SDL_SetAppMetadata("SDL3 2D - bgfx triangle (C++)", "1.0",
                        "com.example.sdl3_2d");
 
@@ -185,14 +215,9 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 
     AppState *st = new AppState();
     *appstate = st;
+    st->max_frames = max_frames;
 
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            st->max_frames = std::atol(argv[++i]);
-        }
-    }
-
-    /* --- 1-4: same SDL3↔bgfx wiring sequence as hello_bgfx.cpp. The first
+    /* --- 1-4: same SDL3↔bgfx wiring sequence as hello_bgfx.cpp. These
      *         four steps are identical between the two files on purpose: the
      *         per-folder isolation rule says no shared header, so duplication
      *         is the cost of independence (same rule as examples/c/ vs
@@ -207,24 +232,20 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 
     bgfx::renderFrame();                                /* single-threaded mode */
 
-    void *nwh = get_native_window_handle(st->window);
-    if (!nwh) {
-        SDL_Log("get_native_window_handle: no Cocoa window pointer.");
+    bgfx::Init init;
+    init.type  = bgfx::RendererType::Count;
+    init.reset = BGFX_RESET_VSYNC;
+    init.debug = true;
+    if (!describe_window(st->window, init.swapChain)) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "no Cocoa window to give to bgfx: this example needs macOS "
+                     "and a real display");
         return SDL_APP_FAILURE;
     }
-    bgfx::PlatformData pd{};
-    pd.nwh = nwh;
-    pd.ndt = nullptr;
-
-    bgfx::Init init;
-    init.type                 = bgfx::RendererType::Count;
-    init.resolution.width     = static_cast<uint32_t>(st->width);
-    init.resolution.height    = static_cast<uint32_t>(st->height);
-    init.resolution.reset     = BGFX_RESET_VSYNC;
-    init.platformData         = pd;
-    init.debug                = true;
     if (!bgfx::init(init)) {
-        return fail("bgfx::init");
+        /* Not fail(): bgfx reports nothing through SDL_GetError(). */
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "bgfx::init failed");
+        return SDL_APP_FAILURE;
     }
     st->bgfx_initialised = true;
     bgfx::setDebug(BGFX_DEBUG_TEXT);
@@ -261,7 +282,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     st->ibh = bgfx::createIndexBuffer(
         bgfx::makeRef(kIndices, sizeof(kIndices)));
     if (!bgfx::isValid(st->vbh) || !bgfx::isValid(st->ibh)) {
-        SDL_Log("bgfx vertex/index buffer creation returned invalid handle.");
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bgfx vertex/index buffer creation returned invalid handle.");
         return SDL_APP_FAILURE;
     }
 
@@ -279,7 +301,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     }
     st->prog = bgfx::createProgram(vsh, fsh, /*_destroyShaders=*/true);
     if (!bgfx::isValid(st->prog)) {
-        SDL_Log("bgfx::createProgram: invalid program handle.");
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bgfx::createProgram: invalid program handle.");
         return SDL_APP_FAILURE;
     }
 
@@ -314,9 +337,9 @@ SDL_AppResult SDL_AppIterate(void *appstate)
     AppState *st = static_cast<AppState *>(appstate);
 
     if (st->resize_pending) {
-        bgfx::reset(static_cast<uint32_t>(st->width),
-                    static_cast<uint32_t>(st->height),
-                    BGFX_RESET_VSYNC);
+        bgfx::SwapChain sc;
+        describe_window(st->window, sc);
+        bgfx::reset(BGFX_RESET_VSYNC, &sc);
         st->resize_pending = false;
     }
 

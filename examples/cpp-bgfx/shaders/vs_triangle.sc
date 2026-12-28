@@ -11,8 +11,8 @@ $input  a_position, a_color0
 $output v_color
 
 // bgfx_shader.sh provides the platform-portable macros and built-ins
-// (vec4, gl_Position, mul, …). It lives under the bgfx source tree in
-// bgfx/src/ — the Makefile's bgfx-shaders rule points shaderc at it via -i.
+// (vec4, gl_Position, mul, …). It is installed next to bgfx's C++ headers;
+// the Makefile's bgfx-shaders rule points shaderc at it via -i.
 #include <bgfx_shader.sh>
 
 void main()

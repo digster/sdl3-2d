@@ -37,9 +37,9 @@
  *
  * THE THREE PIECES OF SDL3↔BGFX WIRING
  * ------------------------------------
- *   1. Get the native window handle from SDL3 (on macOS that's the
- *      `NSWindow*`) and put it into `bgfx::PlatformData::nwh`. bgfx
- *      uses it to attach a Metal layer to the window's content view.
+ *   1. Describe the window as a `bgfx::SwapChain`: its native handle (on
+ *      macOS that's the `NSWindow*`, which bgfx uses to attach a Metal layer
+ *      to the window's content view) plus its size in pixels.
  *
  *   2. Call `bgfx::renderFrame()` ONCE *before* `bgfx::init()`. This is the
  *      documented opt-in to bgfx's single-threaded mode. By default bgfx
@@ -47,8 +47,12 @@
  *      with SDL3's "everything on main thread" expectation on macOS — and
  *      single-threaded mode is plenty fast for a starter.
  *
- *   3. Hand the `PlatformData` to `bgfx::Init` and call `bgfx::init(init)`.
+ *   3. Hand that `SwapChain` to `bgfx::Init` and call `bgfx::init(init)`.
  *      From here on the bgfx API works the same as it would on any platform.
+ *
+ * bgfx's C++ API changes often. This file targets the version pinned in
+ * ./README.md; older ones kept the window handle in `bgfx::PlatformData`
+ * and the size in `init.resolution`, and will not compile with this code.
  *
  * Per-frame the lifecycle is unusually simple — no command buffers, no
  * render-pass begin/end. You set up the view (clear colour + rect), submit
@@ -67,10 +71,9 @@
 #include <SDL3/SDL_main.h>
 
 #include <bgfx/bgfx.h>
-#include <bgfx/platform.h>      // bgfx::PlatformData, bgfx::renderFrame
 
-#include <cstring>              // std::strcmp
-#include <cstdlib>              // std::atol
+#include <charconv>             // std::from_chars
+#include <cstring>              // std::strcmp, std::strlen
 
 /* ──────────────────────────────────────────────────────────────────────────
  * AppState — everything we need between frames.
@@ -97,44 +100,65 @@ struct AppState {
  * below short and uniform — identical convention to cpp-gpu/triangle.cpp. */
 static SDL_AppResult fail(const char *what)
 {
-    SDL_Log("%s: %s", what, SDL_GetError());
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %s", what, SDL_GetError());
     return SDL_APP_FAILURE;
 }
 
-/* Pull the native window handle out of SDL3 for bgfx.
+/* Read the command line. The only option is `--frames N` (N >= 1), which quits
+ * after N frames so scripts can run the demo unattended. Anything else is
+ * rejected: a typo that silently ran forever would hang those scripts. */
+static bool parse_args(int argc, char *argv[], long &max_frames)
+{
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            const char *text = argv[++i], *end = text + std::strlen(text);
+            long n = 0;
+            // `ptr` stops at the first non-digit, so this also refuses "12x".
+            const auto [ptr, ec] = std::from_chars(text, end, n);
+            if (ec == std::errc{} && ptr == end && n >= 1) {
+                max_frames = n;
+                continue;
+            }
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bad argument '%s'\nusage: %s [--frames N]   (N >= 1)",
+                     argv[i], argv[0]);
+        return false;
+    }
+    return true;
+}
+
+/* Describe the SDL window in bgfx's terms: native handle plus size in pixels.
+ * Everything else in `sc` keeps the value it already had.
  *
  * SDL3 exposes platform-specific window pointers through the property API.
  * On macOS (Cocoa) the relevant property is the NSWindow*; bgfx grabs its
- * contentView internally and attaches a CAMetalLayer to it. The Linux and
- * Windows builds would use SDL_PROP_WINDOW_X11_WINDOW_NUMBER or
- * SDL_PROP_WINDOW_WIN32_HWND_POINTER respectively — left as a comment so the
- * shape of the per-platform branch is visible even though we don't compile
- * it on macOS.
+ * contentView internally and attaches a CAMetalLayer to it. This example is
+ * macOS-only; other platforms would read SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+ * SDL_PROP_WINDOW_X11_WINDOW_NUMBER, or the Wayland equivalents here instead.
  *
- * Returns nullptr if SDL hasn't realised a Cocoa window yet — caller should
- * treat that as a fatal init error rather than handing nullptr to bgfx. */
-static void *get_native_window_handle(SDL_Window *window)
+ * Returns false when there is no Cocoa window to hand over (another platform,
+ * or SDL's "dummy" video driver). Treat that as fatal: with a null handle bgfx
+ * would start in headless mode and draw nothing. */
+static bool describe_window(SDL_Window *window, bgfx::SwapChain &sc)
 {
-    SDL_PropertiesID props = SDL_GetWindowProperties(window);
-#if defined(__APPLE__)
-    return SDL_GetPointerProperty(props,
-                                  SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
-                                  nullptr);
-#elif defined(__linux__)
-    /* return reinterpret_cast<void *>(
-     *     SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)); */
-    (void)props; return nullptr;
-#elif defined(_WIN32)
-    /* return SDL_GetPointerProperty(props,
-     *     SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr); */
-    (void)props; return nullptr;
-#else
-    (void)props; return nullptr;
-#endif
+    sc.nwh = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                    SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                                    nullptr);
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    sc.width  = static_cast<uint32_t>(w);
+    sc.height = static_cast<uint32_t>(h);
+    return sc.nwh != nullptr;
 }
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 {
+    long max_frames = -1;                       // -1 = run until quit
+    if (!parse_args(argc, argv, max_frames)) {
+        return SDL_APP_FAILURE;
+    }
+
     SDL_SetAppMetadata("SDL3 2D - bgfx hello (C++)", "1.0",
                        "com.example.sdl3_2d");
 
@@ -144,12 +168,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 
     AppState *st = new AppState();
     *appstate = st;                             // store early so SDL_AppQuit can clean up
-
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            st->max_frames = std::atol(argv[++i]);
-        }
-    }
+    st->max_frames = max_frames;
 
     /* 1. A plain SDL3 window — bgfx will attach its rendering surface to it.
      *    No SDL_WINDOW_METAL flag is needed; bgfx creates the Metal layer
@@ -170,39 +189,27 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
      *    shutdown stall while bgfx joins its worker. */
     bgfx::renderFrame();
 
-    /* 3. Build the PlatformData struct that bgfx needs to talk to the
-     *    operating system. `nwh` is the native window handle (NSWindow* on
-     *    macOS) — the one piece of platform state SDL3 can give us that
-     *    bgfx doesn't already know how to find on its own. `ndt` is the
-     *    native display type, used on Linux for the X11 Display* or Wayland
-     *    wl_display* — on Cocoa it is unused. The other fields are for
-     *    advanced backends (custom Metal layer, swapchain, render context)
-     *    and stay zero for a normal app. */
-    void *nwh = get_native_window_handle(st->window);
-    if (!nwh) {
-        SDL_Log("get_native_window_handle: SDL3 returned a NULL native "
-                "handle — the window probably isn't realised yet, or this "
-                "platform isn't supported by the wiring in this example.");
+    /* 3. Initialise bgfx. `init.swapChain` is the surface to draw on: the one
+     *    piece of platform state bgfx cannot find on its own, so we fill it in
+     *    from the SDL window and leave its other fields at their defaults.
+     *    `RendererType::Count` means "let bgfx auto-select" — on macOS that
+     *    resolves to Metal. `BGFX_RESET_VSYNC` requests a vsync'd backbuffer;
+     *    the same flag goes to bgfx::reset() on resize below. `debug` turns on
+     *    the graphics API's own validation. */
+    bgfx::Init init;
+    init.type  = bgfx::RendererType::Count;
+    init.reset = BGFX_RESET_VSYNC;
+    init.debug = true;
+    if (!describe_window(st->window, init.swapChain)) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "no Cocoa window to give to bgfx: this example needs macOS "
+                     "and a real display");
         return SDL_APP_FAILURE;
     }
-    bgfx::PlatformData pd{};
-    pd.nwh = nwh;
-    pd.ndt = nullptr;
-
-    /* 4. Initialise bgfx. `RendererType::Count` means "let bgfx auto-select"
-     *    — on macOS that resolves to Metal. `BGFX_RESET_VSYNC` requests a
-     *    vsync'd backbuffer; bgfx pairs this with reset() on resize below.
-     *    Debug flag enables internal logging and the debug-text overlay
-     *    (which is otherwise inert even if we call dbgTextPrintf). */
-    bgfx::Init init;
-    init.type                 = bgfx::RendererType::Count;
-    init.resolution.width     = static_cast<uint32_t>(st->width);
-    init.resolution.height    = static_cast<uint32_t>(st->height);
-    init.resolution.reset     = BGFX_RESET_VSYNC;
-    init.platformData         = pd;
-    init.debug                = true;
     if (!bgfx::init(init)) {
-        return fail("bgfx::init");
+        /* Not fail(): bgfx reports nothing through SDL_GetError(). */
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "bgfx::init failed");
+        return SDL_APP_FAILURE;
     }
     st->bgfx_initialised = true;
     bgfx::setDebug(BGFX_DEBUG_TEXT);
@@ -212,7 +219,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     SDL_Log("bgfx hello: renderer = %s",
             bgfx::getRendererName(bgfx::getRendererType()));
 
-    /* 5. Configure view 0 — bgfx's "view" is a logical drawing target with a
+    /* 4. Configure view 0 — bgfx's "view" is a logical drawing target with a
      *    clear colour, viewport rect and (later) framebuffer attachment. A
      *    real game uses many views (shadow pass, gbuffer, post, UI); we use
      *    just view 0 for the backbuffer. The clear colour is 0xRRGGBBAA;
@@ -266,11 +273,12 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 
     /* Apply any pending resize before drawing. bgfx::reset re-creates the
      * swapchain and resizes the backbuffer; everything else (views, shaders,
-     * buffers) stays valid across the call. */
+     * buffers) stays valid across the call. Fields of a SwapChain we don't set
+     * keep the value they had at init. */
     if (st->resize_pending) {
-        bgfx::reset(static_cast<uint32_t>(st->width),
-                    static_cast<uint32_t>(st->height),
-                    BGFX_RESET_VSYNC);
+        bgfx::SwapChain sc;
+        describe_window(st->window, sc);
+        bgfx::reset(BGFX_RESET_VSYNC, &sc);
         st->resize_pending = false;
     }
 
