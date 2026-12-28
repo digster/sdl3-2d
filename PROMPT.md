@@ -97,3 +97,10 @@ Resulting in: new `examples/cpp-gpu-shadercross/` folder
 (`triangle_shadercross.cpp` + parallel `.hlsl` and `.glsl` shader sources +
 sibling `README.md`), Makefile/CMake updates for optional detection, and the
 new recipe 13.
+
+## 2026-12-28 — In-depth analysis for improvements
+
+- Do an in-depth analysis for any improvements.
+
+Outcome: analysis only, no code changed. Findings and how each was checked are
+in `memory/2026-12-28.md`.
