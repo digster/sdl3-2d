@@ -18,25 +18,58 @@
  * `make smoke` for non-interactive verification).
  */
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>   /* include in the ONE file that defines main():
+                              * some platforms need SDL to wrap it */
 #include "gfx.h"
 
+#include <errno.h>
 #include <stdbool.h>
+#include <stdlib.h>   /* strtol */
 #include <string.h>   /* strcmp */
-#include <stdlib.h>   /* atol   */
 
-int main(int argc, char **argv)
+/* Longest time step the update will ever see, in seconds. Dragging the window,
+ * sleeping the laptop or stopping at a breakpoint all freeze this loop; without
+ * a cap, the next frame would move everything by the whole missing time at once
+ * and objects would jump across the screen. */
+#define MAX_DT 0.05f
+
+/*
+ * Read the command line. The only option is `--frames N` (N >= 1), which quits
+ * after N frames so scripts can run the demo unattended. Anything else is
+ * rejected: a typo that silently ran forever would hang those scripts.
+ */
+static bool parse_args(int argc, char **argv, long *max_frames)
 {
-    /* --- optional `--frames N`: auto-quit after N frames (smoke runs) --- */
-    long max_frames = -1;            /* -1 means "run until the user quits" */
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            max_frames = atol(argv[++i]);
+            char *end = NULL;
+            errno = 0;
+            const long n = strtol(argv[++i], &end, 10);
+            /* `end` stops at the first non-digit, so this also refuses "12x". */
+            if (end != argv[i] && *end == '\0' && errno == 0 && n >= 1) {
+                *max_frames = n;
+                continue;
+            }
         }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bad argument '%s'\nusage: %s [--frames N]   (N >= 1)",
+                     argv[i], argv[0]);
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char *argv[])
+{
+    long max_frames = -1;            /* -1 means "run until the user quits" */
+    if (!parse_args(argc, argv, &max_frames)) {
+        return 1;
     }
 
     /* --- 1. Initialise SDL. NOTE: SDL3 returns true on success. --- */
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        SDL_Log("SDL_Init failed: %s", SDL_GetError());
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "SDL_Init failed: %s", SDL_GetError());
         return 1;
     }
 
@@ -46,7 +79,8 @@ int main(int argc, char **argv)
     if (!SDL_CreateWindowAndRenderer("SDL3 2D - traditional loop (C)",
                                      800, 600, SDL_WINDOW_RESIZABLE,
                                      &window, &renderer)) {
-        SDL_Log("SDL_CreateWindowAndRenderer failed: %s", SDL_GetError());
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "SDL_CreateWindowAndRenderer failed: %s", SDL_GetError());
         SDL_Quit();
         return 1;
     }
@@ -54,6 +88,10 @@ int main(int argc, char **argv)
     /* --- 3. Vsync caps us to the display refresh so the loop doesn't spin
      *        the CPU at thousands of fps. Pass 1 = sync every refresh. --- */
     SDL_SetRenderVSync(renderer, 1);
+
+    /* Blending is off on a new renderer. Without this line the alpha passed to
+     * gfx_set_color() would be ignored. */
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
 
     /* Animation state for the dt-driven bouncing ball. */
     float ball_x = 140.0f, ball_y = 420.0f;
@@ -91,9 +129,9 @@ int main(int argc, char **argv)
             }
         }
 
-        /* --- 5. Update. dt = seconds since last frame. --- */
+        /* --- 5. Update. dt = seconds since last frame, capped. --- */
         Uint64 now_ns = SDL_GetTicksNS();
-        float  dt     = (float)(now_ns - prev_ns) / 1.0e9f;
+        float  dt     = SDL_min((float)(now_ns - prev_ns) / 1.0e9f, MAX_DT);
         prev_ns = now_ns;
 
         /* Query the live window size so the ball still bounces correctly
