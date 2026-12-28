@@ -1,12 +1,11 @@
-# Zero-build fallback for clangd. INACTIVE while named ".clangd.old"
-# (clangd only reads a file named exactly ".clangd").
-#
-# Use this if you do NOT want to run `make compdb` / generate a
-# compile_commands.json:  rename this file to ".clangd".
+# Tells clangd where SDL3 lives, so the editor works before (or without) running
+# `make compdb`. With a compile_commands.json present this only adds one more
+# include path, which is harmless.
 #
 # Quoted local includes ("gfx.hpp" / "gfx.h") resolve relative to the source
-# file automatically, so the only flag clangd is missing is where SDL3 lives.
-# This path is the Homebrew (Apple Silicon) location; change it for Intel
-# (/usr/local/include) or a custom prefix.
+# file automatically, so this is the only flag clangd is missing. The path is
+# the Homebrew (Apple Silicon) location; change it for Intel (/usr/local/include)
+# or a custom prefix. Most Linux packages install to /usr/include, which clangd
+# already searches.
 CompileFlags:
   Add: [-I/opt/homebrew/include]
