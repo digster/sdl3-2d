@@ -21,36 +21,46 @@
  *
  * SHADERS, AND WHY THEY ARE EMBEDDED AS TEXT
  * ------------------------------------------
- * A pipeline needs a compiled vertex shader and fragment shader. SDL_GPU can
- * consume several shader formats (SPIR-V, DXIL, MSL, ...). SPIR-V would force
- * an offline shader-compiler toolchain (glslang / shadercross) into the build
- * — which would break this template's core promise of "just `brew install
- * sdl3`, nothing else." Instead we hand SDL the Metal Shading Language source
- * directly (SDL_GPU_SHADERFORMAT_MSL); the macOS Metal backend compiles it at
- * runtime. The shaders therefore live below as commented string literals — no
- * extra files, no extra build step, this folder still copies out and builds
- * on its own like the other examples.
+ * A pipeline needs a compiled vertex shader and fragment shader, and each
+ * graphics API reads a different format. This example carries two, and picks
+ * the one the device asks for (see create_shader below):
+ *
+ *     Metal  — Metal Shading Language *source text* (MSL). The backend compiles
+ *              it at runtime, so it can live below as commented strings. These
+ *              strings are the version to read and learn from.
+ *     Vulkan — SPIR-V, which is binary. It is compiled ahead of time from the
+ *              small GLSL files in shaders/ and committed in triangle_spirv.h.
+ *
+ * Either way there is no shader compiler in the normal build: installing SDL3
+ * is enough, and this folder still copies out and builds on its own. You only
+ * need glslang if you EDIT the shaders: change the MSL string and the matching
+ * GLSL file, then run `make gpu-spirv`. (Writing every shader twice does not
+ * scale; examples/cpp-gpu-shadercross/ shows the single-source answer.)
  *
  * There is no gfx.hpp here on purpose: SDL_GPU and SDL_Renderer are mutually
  * exclusive ways to draw, so this example shares no source with the others.
  *
  * Loop style mirrors examples/cpp/callbacks.cpp (SDL_MAIN_USE_CALLBACKS), so
- * the two C++ examples read consistently and this one stays portable to
- * web/mobile later.
+ * the two C++ examples read consistently. The callback loop also suits mobile,
+ * but note that SDL_GPU itself has no web backend.
  *
  * Run `./demo_gpu` for a window, or `./demo_gpu --frames 120` to render 120
- * frames then exit (used by `make smoke`; works even with no display because
- * a NULL swapchain frame is handled gracefully — see SDL_AppIterate).
+ * frames then exit (used by `make smoke`). Unlike the 2D demos this one always
+ * needs a GPU driver and a video driver that can host it, so it cannot run
+ * under SDL's "dummy" video driver.
  */
 #define SDL_MAIN_USE_CALLBACKS 1
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>     // provides the real entry point (also on macOS)
 
-#include <cstring>            // std::strcmp
-#include <cstdlib>            // std::atol
+#include <charconv>           // std::from_chars
+#include <cstring>            // std::strcmp, std::strlen
+
+#include "triangle_spirv.h"   // the same two shaders, precompiled for Vulkan
 
 /* ──────────────────────────────────────────────────────────────────────────
  * The two shader stages of the pipeline, written in Metal Shading Language.
+ * (Their Vulkan twins in triangle_spirv.h do exactly the same work.)
  *
  * Note there is NO vertex buffer anywhere in this program. The three vertices
  * are baked into the vertex shader and selected by `[[vertex_id]]` — the index
@@ -131,12 +141,70 @@ struct AppState {
  * below short and uniform. */
 static SDL_AppResult fail(const char *what)
 {
-    SDL_Log("%s: %s", what, SDL_GetError());
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %s", what, SDL_GetError());
     return SDL_APP_FAILURE;
 }
 
+/* Read the command line. The only option is `--frames N` (N >= 1), which quits
+ * after N frames so scripts can run the demo unattended. Anything else is
+ * rejected: a typo that silently ran forever would hang those scripts. */
+static bool parse_args(int argc, char *argv[], long &max_frames)
+{
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            const char *text = argv[++i], *end = text + std::strlen(text);
+            long n = 0;
+            // `ptr` stops at the first non-digit, so this also refuses "12x".
+            const auto [ptr, ec] = std::from_chars(text, end, n);
+            if (ec == std::errc{} && ptr == end && n >= 1) {
+                max_frames = n;
+                continue;
+            }
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "bad argument '%s'\nusage: %s [--frames N]   (N >= 1)",
+                     argv[i], argv[0]);
+        return false;
+    }
+    return true;
+}
+
+/* Compile one shader stage in whichever format this device reads. Returns
+ * nullptr on failure (see SDL_GetError).
+ *
+ * The resource counts in the create-info (samplers / storage / uniform buffers)
+ * stay 0 because these shaders take no resources — they are pure functions of
+ * the vertex index. */
+static SDL_GPUShader *create_shader(SDL_GPUDevice *device, SDL_GPUShaderStage stage)
+{
+    const bool is_vertex = (stage == SDL_GPU_SHADERSTAGE_VERTEX);
+
+    SDL_GPUShaderCreateInfo info{};
+    info.stage = stage;
+
+    if (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_MSL) {   // Metal
+        const char *source = is_vertex ? kVertexShaderMSL : kFragmentShaderMSL;
+        info.format     = SDL_GPU_SHADERFORMAT_MSL;
+        info.code       = reinterpret_cast<const Uint8 *>(source);
+        info.code_size  = std::strlen(source);
+        info.entrypoint = is_vertex ? "vertexMain" : "fragmentMain";    // MSL function name
+    } else {                                                            // Vulkan
+        info.format     = SDL_GPU_SHADERFORMAT_SPIRV;
+        info.code       = reinterpret_cast<const Uint8 *>(is_vertex ? kVertexShaderSPIRV
+                                                                    : kFragmentShaderSPIRV);
+        info.code_size  = is_vertex ? sizeof(kVertexShaderSPIRV)
+                                    : sizeof(kFragmentShaderSPIRV);
+        info.entrypoint = "main";                                       // always, in GLSL
+    }
+    return SDL_CreateGPUShader(device, &info);
+}
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 {
+    long max_frames = -1;                       // -1 = run until quit
+    if (!parse_args(argc, argv, max_frames)) {
+        return SDL_APP_FAILURE;
+    }
+
     SDL_SetAppMetadata("SDL3 2D - GPU triangle (C++)", "1.0",
                        "com.example.sdl3_2d");
 
@@ -146,19 +214,15 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 
     AppState *st = new AppState();
     *appstate = st;                             // store early so SDL_AppQuit can clean up
+    st->max_frames = max_frames;
 
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            st->max_frames = std::atol(argv[++i]);
-        }
-    }
-
-    /* 1. Create the GPU device. We advertise that we will supply MSL shaders;
-     *    on macOS that selects the Metal backend. `debug_mode = true` turns on
+    /* 1. Create the GPU device. We advertise the shader formats we can supply
+     *    and SDL picks a backend that reads one of them: MSL selects Metal on
+     *    macOS, SPIR-V selects Vulkan elsewhere. `debug_mode = true` turns on
      *    the backend's validation/labels — invaluable while learning, and the
-     *    cost is irrelevant for a starter. `name = NULL` lets SDL pick the
-     *    backend (only Metal is viable on macOS anyway). */
-    st->device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL,
+     *    cost is irrelevant for a starter. `name = NULL` means no preference
+     *    for a particular backend. */
+    st->device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV,
                                      /*debug_mode=*/true, /*name=*/nullptr);
     if (!st->device) {
         return fail("SDL_CreateGPUDevice");
@@ -182,27 +246,12 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         return fail("SDL_ClaimWindowForGPUDevice");
     }
 
-    /* 4. Compile the two shader stages from the MSL source above. The count
-     *    fields (samplers / storage / uniform buffers) are all 0 because these
-     *    shaders take no resources — they are pure functions of vertex_id. */
-    SDL_GPUShaderCreateInfo vsi{};
-    vsi.code        = reinterpret_cast<const Uint8 *>(kVertexShaderMSL);
-    vsi.code_size   = std::strlen(kVertexShaderMSL);
-    vsi.entrypoint  = "vertexMain";             // must match the MSL function name
-    vsi.format      = SDL_GPU_SHADERFORMAT_MSL;
-    vsi.stage       = SDL_GPU_SHADERSTAGE_VERTEX;
-    SDL_GPUShader *vs = SDL_CreateGPUShader(st->device, &vsi);
+    /* 4. Compile the two shader stages, in the format this device reads. */
+    SDL_GPUShader *vs = create_shader(st->device, SDL_GPU_SHADERSTAGE_VERTEX);
     if (!vs) {
         return fail("SDL_CreateGPUShader (vertex)");
     }
-
-    SDL_GPUShaderCreateInfo fsi{};
-    fsi.code        = reinterpret_cast<const Uint8 *>(kFragmentShaderMSL);
-    fsi.code_size   = std::strlen(kFragmentShaderMSL);
-    fsi.entrypoint  = "fragmentMain";
-    fsi.format      = SDL_GPU_SHADERFORMAT_MSL;
-    fsi.stage       = SDL_GPU_SHADERSTAGE_FRAGMENT;
-    SDL_GPUShader *fs = SDL_CreateGPUShader(st->device, &fsi);
+    SDL_GPUShader *fs = create_shader(st->device, SDL_GPU_SHADERSTAGE_FRAGMENT);
     if (!fs) {
         SDL_ReleaseGPUShader(st->device, vs);
         return fail("SDL_CreateGPUShader (fragment)");
@@ -216,7 +265,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
      *    query it rather than hardcoding (it varies by platform/display).
      *
      *    vertex_input_state is left zero — no vertex buffers, because the
-     *    vertices live in the shader (see the MSL note above). Everything
+     *    vertices live in the shader (see the note above). Everything
      *    zero-initialized (rasterizer / multisample / depth-stencil) gives the
      *    correct defaults for one opaque triangle: solid fill, no culling, 1
      *    sample, no depth test. */
@@ -288,12 +337,11 @@ SDL_AppResult SDL_AppIterate(void *appstate)
 
     /* b. Get the swapchain texture to draw into for this frame.
      *
-     *    FOOTGUN: this can RETURN SUCCESS YET HAND BACK A NULL texture — the
-     *    window is minimized/occluded, or (relevant to `make smoke`) there is
-     *    no display at all. NULL is not an error; there is simply nothing to
-     *    draw to this frame. We must still submit the (empty) command buffer
-     *    and carry on, otherwise the frame leaks and headless smoke runs would
-     *    fail. Only a `false` return is a real error. */
+     *    FOOTGUN: this can RETURN SUCCESS YET HAND BACK A NULL texture, for
+     *    example while the window is minimized. NULL is not an error; there is
+     *    simply nothing to draw to this frame. We must still submit the (empty)
+     *    command buffer and carry on, otherwise the frame leaks. Only a `false`
+     *    return is a real error. */
     SDL_GPUTexture *swap = nullptr;
     Uint32 sw = 0, sh = 0;
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, st->window,
