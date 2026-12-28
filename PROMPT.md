@@ -104,3 +104,12 @@ new recipe 13.
 
 Outcome: analysis only, no code changed. Findings and how each was checked are
 in `memory/2026-12-28.md`.
+
+## 2026-12-28 — Cross-check against outside feedback
+
+- I got some feedback on this repo while working on another repo. See if you
+  missed any points. (Two screenshots: bgfx examples, bgfx README, main README,
+  leftover submodule, Mac-only `triangle.cpp`.)
+
+Outcome: checked each point, no code changed. Results are appended to
+`memory/2026-12-28.md`.
