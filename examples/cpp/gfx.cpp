@@ -12,6 +12,7 @@
  */
 #include "gfx.hpp"
 
+#include <array>
 #include <cmath>   // std::sqrt — used by the filled-circle scanline math
 
 namespace gfx {
@@ -68,21 +69,47 @@ void circle(SDL_Renderer *renderer, float cx, float cy, float radius)
      * decision variable: its sign tells us whether the next pixel steps
      * straight down (y++) or also inward (x--), using only integer adds — no
      * trig, no sqrt in the loop.
+     *
+     * Two details about the drawing itself:
+     *  - Points are collected and sent with SDL_RenderPoints, because one call
+     *    per batch is noticeably cheaper than one call per pixel.
+     *  - Where octants meet, mirroring yields the same pixel twice (on the axes,
+     *    y == 0, and on the diagonals, x == y). Those repeats are skipped: with
+     *    a translucent colour they would stand out as extra-dense dots.
      */
+    // Any size of at least 8 works; 256 covers a radius of about 45 px in one
+    // batch.
+    std::array<SDL_FPoint, 256> pts;
+    int n = 0;
     int x = static_cast<int>(radius);
     int y = 0;
     int d = 1 - x;
 
     while (x >= y) {
-        // 8 mirrored points of the current (x, y) about the centre.
-        SDL_RenderPoint(renderer, cx + static_cast<float>(x), cy + static_cast<float>(y));
-        SDL_RenderPoint(renderer, cx - static_cast<float>(x), cy + static_cast<float>(y));
-        SDL_RenderPoint(renderer, cx + static_cast<float>(x), cy - static_cast<float>(y));
-        SDL_RenderPoint(renderer, cx - static_cast<float>(x), cy - static_cast<float>(y));
-        SDL_RenderPoint(renderer, cx + static_cast<float>(y), cy + static_cast<float>(x));
-        SDL_RenderPoint(renderer, cx - static_cast<float>(y), cy + static_cast<float>(x));
-        SDL_RenderPoint(renderer, cx + static_cast<float>(y), cy - static_cast<float>(x));
-        SDL_RenderPoint(renderer, cx - static_cast<float>(y), cy - static_cast<float>(x));
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+
+        if (n > static_cast<int>(pts.size()) - 8) {   // no room for 8 more: flush
+            SDL_RenderPoints(renderer, pts.data(), n);
+            n = 0;
+        }
+
+        // Up to 8 mirrored points of the current (x, y) about the centre.
+        pts[n++] = SDL_FPoint{ cx + fx, cy + fy };
+        if (x != 0) {
+            pts[n++] = SDL_FPoint{ cx - fx, cy - fy };
+        }
+        if (x != 0 && y != 0) {
+            pts[n++] = SDL_FPoint{ cx - fx, cy + fy };
+            pts[n++] = SDL_FPoint{ cx + fx, cy - fy };
+        }
+        if (x != y) {                         // the same again, x/y swapped
+            pts[n++] = SDL_FPoint{ cx + fy, cy + fx };
+            pts[n++] = SDL_FPoint{ cx - fy, cy - fx };
+            if (y != 0) {
+                pts[n++] = SDL_FPoint{ cx - fy, cy + fx };
+                pts[n++] = SDL_FPoint{ cx + fy, cy - fx };
+            }
+        }
 
         y++;
         if (d <= 0) {
@@ -92,6 +119,7 @@ void circle(SDL_Renderer *renderer, float cx, float cy, float radius)
             d += 2 * (y - x) + 1;             // step diagonally: y++, x--
         }
     }
+    SDL_RenderPoints(renderer, pts.data(), n);
 }
 
 void fill_circle(SDL_Renderer *renderer, float cx, float cy, float radius)

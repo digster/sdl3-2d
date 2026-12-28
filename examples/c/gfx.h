@@ -35,9 +35,12 @@ void gfx_clear(SDL_Renderer *renderer, Uint8 r, Uint8 g, Uint8 b);
 /*
  * Set the colour used by every subsequent gfx_* draw call.
  *
- * `a` is alpha (0 = fully transparent, 255 = fully opaque). For alpha to
- * actually blend you need the renderer in blend mode; SDL3 renderers default
- * to SDL_BLENDMODE_BLEND so translucent draws work out of the box.
+ * `a` is alpha (0 = fully transparent, 255 = fully opaque). It only has an
+ * effect once blending is on, and a new SDL3 renderer starts with it OFF
+ * (SDL_BLENDMODE_NONE), which draws every colour as if it were opaque. Turn it
+ * on once, right after creating the renderer:
+ *
+ *     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
  */
 void gfx_set_color(SDL_Renderer *renderer, Uint8 r, Uint8 g, Uint8 b, Uint8 a);
 
@@ -59,7 +62,8 @@ void gfx_fill_rect(SDL_Renderer *renderer, float x, float y, float w, float h);
 
 /*
  * Draw the OUTLINE of a circle centred at (cx, cy) with the given radius,
- * using the integer midpoint-circle algorithm. A radius <= 0 draws nothing.
+ * using the integer midpoint-circle algorithm. Each pixel is drawn exactly
+ * once, so a translucent outline is even. A radius <= 0 draws nothing.
  */
 void gfx_circle(SDL_Renderer *renderer, float cx, float cy, float radius);
 
